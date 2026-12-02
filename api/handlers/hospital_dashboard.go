@@ -25,6 +25,7 @@ type HospitalDashboardHandler struct {
 	AdminStore    *admin.Store
 	AuthStore     *auth.Store
 	WSManager     *websocket.Manager
+	Realtime      RealtimePublisher
 	EventBus      *eventbus.InMemoryBus
 }
 
@@ -492,23 +493,31 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 		}
 		_ = h.EventBus.PublishEvent(eventbus.ChannelRideConditionUpdated, evt)
 	}
-	// Push to driver via WS
+	// Push to driver via WS + Centrifuge
 	if rideDoc.DriverID != nil {
-		h.WSManager.SendToClient("driver", *rideDoc.DriverID, "CONDITION_UPDATE", map[string]interface{}{
-			"ride_id": rideID,
-			"level":   level,
+		condPayload := map[string]interface{}{
+			"ride_id":  rideID,
+			"level":    level,
 			"severity": upd.Severity,
-			"note":    req.Note,
-		})
+			"note":     req.Note,
+		}
+		h.WSManager.SendToClient("driver", *rideDoc.DriverID, "CONDITION_UPDATE", condPayload)
+		if h.Realtime != nil {
+			h.Realtime.PublishToDriver(*rideDoc.DriverID, "CONDITION_UPDATE", condPayload)
+		}
 	}
 	// Push to hospital watchers if hospital linked
 	if rideDoc.HospitalID != nil {
-		h.WSManager.SendToRideWatchers(rideID, "CONDITION_UPDATE", map[string]interface{}{
-			"ride_id": rideID,
-			"level":   level,
+		condPayload := map[string]interface{}{
+			"ride_id":  rideID,
+			"level":    level,
 			"severity": upd.Severity,
-			"note":    req.Note,
-		})
+			"note":     req.Note,
+		}
+		h.WSManager.SendToRideWatchers(rideID, "CONDITION_UPDATE", condPayload)
+		if h.Realtime != nil {
+			h.Realtime.PublishToRide(rideID, "CONDITION_UPDATE", condPayload)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{"detail": "Condition updated", "level": level})
@@ -788,11 +797,18 @@ func (h *HospitalDashboardHandler) HandleDeclineRide(w http.ResponseWriter, r *h
 	if driverID != "" && h.WSManager != nil {
 		h.WSManager.SendToClient("driver", driverID, websocket.EventDestinationChanged, fullDest)
 	}
+	if driverID != "" && h.Realtime != nil {
+		h.Realtime.PublishToDriver(driverID, websocket.EventDestinationChanged, fullDest)
+	}
 	// Notify the riding user directly with the FULL payload (foreground:
 	// instant screen update, no re-fetch). Background delivery is via FCM
 	// below (eventbus), since WS can't reach a killed app.
 	if h.WSManager != nil {
 		h.WSManager.SendToClient("user", rideDoc.UserID, websocket.EventDestinationChanged, fullDest)
+	}
+	if h.Realtime != nil {
+		h.Realtime.PublishToUser(rideDoc.UserID, websocket.EventDestinationChanged, fullDest)
+		h.Realtime.PublishToRide(rideDoc.ID, websocket.EventRideUpdate, fullDest)
 	}
 	if h.WSManager != nil {
 		// Old desk: drop instantly instead of waiting for the 10s poll.

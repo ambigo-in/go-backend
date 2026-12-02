@@ -749,6 +749,37 @@ func (s *HospitalStore) FindByID(ctx context.Context, id string) (*Hospital, err
 	return h, nil
 }
 
+// FindNamesByIDs batch-fetches en_US hospital names for multiple IDs in 1 query.
+func (s *HospitalStore) FindNamesByIDs(ctx context.Context, idList []string) (map[string]string, error) {
+	valid := make([]string, 0, len(idList))
+	seen := make(map[string]struct{}, len(idList))
+	for _, id := range idList {
+		if ids.IsValid(id) {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				valid = append(valid, id)
+			}
+		}
+	}
+	out := make(map[string]string, len(valid))
+	if len(valid) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id::text, COALESCE(name->>'en_US', '') FROM hospitals WHERE id = ANY($1::uuid[])`, valid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		out[id] = name
+	}
+	return out, rows.Err()
+}
+
 func (s *HospitalStore) DeleteHospital(ctx context.Context, id string) error {
 	if !ids.IsValid(id) {
 		return fmt.Errorf("invalid hospital id: %s", id)

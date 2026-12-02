@@ -17,9 +17,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// OfferStoreAPI persists active 30s ride offers so foreground/FCM wakeups can
+// recover pending offers reliably after reconnects or cold starts.
+type OfferStoreAPI interface {
+	UpsertOffer(ctx context.Context, rideID, driverID string, payload interface{}, offeredAt, expiresAt time.Time) error
+	MarkOfferStatus(ctx context.Context, rideID, driverID, status string) error
+	WithdrawOtherOffers(ctx context.Context, rideID, winnerDriverID string) error
+	CloseRideOffers(ctx context.Context, rideID, status string) error
+}
+
 type Dispatcher struct {
 	Matcher         *Matcher
 	RideStore       RideStoreAPI
+	OfferStore      OfferStoreAPI
 	EventBus        *eventbus.InMemoryBus
 	WSManager       *websocket.Manager
 	MaxCandidates   int
@@ -162,6 +172,9 @@ func (d *Dispatcher) HandleDriverAccept(ctx context.Context, rideID string, driv
 		d.WSManager.LocStore.SetDriverStatus(driverID, "BUSY")
 	}
 
+	d.markOfferStatus(rideID, driverID, "ACCEPTED")
+	d.withdrawOtherOffersInDB(rideID, driverID)
+
 	d.mu.RLock()
 	ch, exists := d.acceptChannels[rideID]
 	d.mu.RUnlock()
@@ -190,6 +203,8 @@ func (d *Dispatcher) HandleDriverAccept(ctx context.Context, rideID string, driv
 
 // HandleDriverDecline implements websocket.DeclineHandler.
 func (d *Dispatcher) HandleDriverDecline(ctx context.Context, rideID, driverID string) {
+	d.markOfferStatus(rideID, driverID, "DECLINED")
+
 	d.mu.RLock()
 	ch, exists := d.declineChannels[rideID]
 	d.mu.RUnlock()
@@ -209,9 +224,77 @@ func (d *Dispatcher) persistDispatchMetadata(rideID string, meta *ride.DispatchM
 	d.RideStore.UpdateDispatchMetadata(ctx, rideID, meta)
 }
 
+func (d *Dispatcher) publishOffer(p eventbus.RideDriverOfferedPayload) {
+	if d.OfferStore != nil {
+		now := time.Now().UTC()
+		expiresAt := now.Add(time.Duration(p.OfferExpiresIn) * time.Second)
+		offerDoc := map[string]interface{}{
+			"ride_id":               p.RideID,
+			"user_id":               p.UserID,
+			"pickup_lat":            p.PickupLat,
+			"pickup_lng":            p.PickupLng,
+			"pickup_address":        p.PickupAddress,
+			"dropoff_lat":           p.DropoffLat,
+			"dropoff_lng":           p.DropoffLng,
+			"drop_address":          p.DropAddress,
+			"eta_seconds":           p.ETASeconds,
+			"distance_km":           p.TripDistanceKm,
+			"pickup_distance_km":    p.PickupDistanceKm,
+			"trip_duration_seconds": p.TripDurationSeconds,
+			"fare":                  p.Fare,
+			"cost":                  p.DriverShare,
+			"payment_mode":          p.PaymentMode,
+			"is_sos":                p.IsSOS,
+			"amb_type_id":           p.AmbTypeID,
+			"offered_at":            p.OfferedAt,
+			"offer_expires_in":      p.OfferExpiresIn,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := d.OfferStore.UpsertOffer(ctx, p.RideID, p.DriverID, offerDoc, now, expiresAt); err != nil {
+			logger.Log.Warn().Err(err).Str("ride_id", p.RideID).Str("driver_id", p.DriverID).Msg("Failed to persist ride offer")
+		}
+		cancel()
+	}
+	d.EventBus.PublishEvent(eventbus.ChannelRideDriverOffered, p)
+}
+
+func (d *Dispatcher) markOfferStatus(rideID, driverID, status string) {
+	if d.OfferStore == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := d.OfferStore.MarkOfferStatus(ctx, rideID, driverID, status); err != nil {
+		logger.Log.Warn().Err(err).Str("ride_id", rideID).Str("driver_id", driverID).Str("status", status).Msg("Failed to update offer status")
+	}
+}
+
+func (d *Dispatcher) withdrawOtherOffersInDB(rideID, winnerID string) {
+	if d.OfferStore == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := d.OfferStore.WithdrawOtherOffers(ctx, rideID, winnerID); err != nil {
+		logger.Log.Warn().Err(err).Str("ride_id", rideID).Msg("Failed to withdraw other offers")
+	}
+}
+
+func (d *Dispatcher) closeRideOffers(rideID, status string) {
+	if d.OfferStore == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := d.OfferStore.CloseRideOffers(ctx, rideID, status); err != nil {
+		logger.Log.Warn().Err(err).Str("ride_id", rideID).Str("status", status).Msg("Failed to close ride offers")
+	}
+}
+
 // withdrawOthers notifies broadcast losers that the ride was won by someone
 // else, so their offer cards disappear instead of lingering to expiry.
 func (d *Dispatcher) withdrawOthers(rideID string, candidates []Candidate, winnerID, reqID string) {
+	d.withdrawOtherOffersInDB(rideID, winnerID)
 	for _, c := range candidates {
 		if c.DriverID == winnerID {
 			continue
@@ -291,7 +374,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 
 		r.DispatchMetadata.OffersSent++
 
-		d.EventBus.PublishEvent(eventbus.ChannelRideDriverOffered, eventbus.RideDriverOfferedPayload{
+		d.publishOffer(eventbus.RideDriverOfferedPayload{
 			RideID:              rideIDStr,
 			DriverID:            candidate.DriverID,
 			UserID:              r.UserID,
@@ -344,6 +427,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 				return false, false
 			case <-candidateTimer.C:
 				r.DispatchMetadata.OffersTimedOut++
+				d.markOfferStatus(rideIDStr, candidate.DriverID, "EXPIRED")
 				logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", candidate.DriverID).Str("request_id", reqID).Msg("Driver timed out. Moving to next.")
 				return false, false
 			case <-checkTicker.C:
@@ -351,6 +435,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 				currentRide, err := d.RideStore.GetRideByID(ctx, rideIDStr)
 				cancel()
 				if err != nil || currentRide == nil || currentRide.Status != ride.StatusSearching {
+					d.closeRideOffers(rideIDStr, "WITHDRAWN")
 					logger.Log.Warn().Str("ride_id", rideIDStr).Msg("Ride was cancelled externally, stopping matching loop")
 					return false, true
 				}
@@ -373,7 +458,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 
 			r.DispatchMetadata.OffersSent++
 
-			d.EventBus.PublishEvent(eventbus.ChannelRideDriverOffered, eventbus.RideDriverOfferedPayload{
+			d.publishOffer(eventbus.RideDriverOfferedPayload{
 				RideID:              rideIDStr,
 				DriverID:            c.DriverID,
 				UserID:              r.UserID,
@@ -432,6 +517,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 				}
 			case <-candidateTimer.C:
 				r.DispatchMetadata.OffersTimedOut += len(candidates) - declined
+				d.closeRideOffers(rideIDStr, "EXPIRED")
 				logger.Log.Info().Str("ride_id", rideIDStr).Int("declined", declined).Int("total", len(candidates)).Str("request_id", reqID).Msg("Broadcast window expired")
 				return false, false
 			case <-checkTicker.C:
@@ -439,6 +525,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 				currentRide, err := d.RideStore.GetRideByID(ctx, rideIDStr)
 				cancel()
 				if err != nil || currentRide == nil || currentRide.Status != ride.StatusSearching {
+					d.closeRideOffers(rideIDStr, "WITHDRAWN")
 					logger.Log.Warn().Str("ride_id", rideIDStr).Msg("Ride was cancelled externally, stopping matching loop")
 					return false, true
 				}
@@ -481,6 +568,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 	}
 	if err != nil || len(candidates) == 0 {
 		if hospitalOffered == 0 {
+			d.closeRideOffers(rideIDStr, "EXPIRED")
 			availableTypes := d.Matcher.FindAvailableOtherTypes(pickupLat, pickupLng, ambTypeID)
 			logger.Log.Warn().Str("ride_id", rideIDStr).Str("request_id", reqID).Msg("No drivers found. Cancelling.")
 			d.RideStore.CancelRide(context.Background(), rideIDStr, ride.StatusSearching, "no_drivers", availableTypes)
@@ -509,6 +597,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 		}
 	}
 
+	d.closeRideOffers(rideIDStr, "EXPIRED")
 	r.DispatchMetadata.AssignmentLatencyMs = int(time.Since(startTime).Milliseconds())
 	d.persistDispatchMetadata(rideIDStr, &r.DispatchMetadata)
 

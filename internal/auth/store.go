@@ -227,14 +227,15 @@ func scanHospitalReceptionistRow(row pgx.Row) (*HospitalReceptionist, error) {
 	var status sql.NullString
 	var mustChange sql.NullBool
 	var invitedAt sql.NullTime
-	var id, hospitalID, createdByMDID string
+	var id, hospitalID string
+	var createdByMDID sql.NullString
 	err := row.Scan(&id, &hospitalID, &createdByMDID, &r.Name, &r.Username, &r.PasswordHash, &mobile, &r.Active, &r.CreatedAt, &jwtToken, &email, &status, &mustChange, &invitedAt, &role, &roleID)
 	if err != nil {
 		return nil, err
 	}
 	r.ID = id
 	r.HospitalID = hospitalID
-	r.CreatedByMDID = createdByMDID
+	r.CreatedByMDID = createdByMDID.String
 	r.Mobile = mobile
 	r.JWTToken = jwtToken
 	r.Email = email
@@ -848,6 +849,53 @@ func (s *Store) FindDriverByID(ctx context.Context, id string) (*Driver, error) 
 		return nil, err
 	}
 	return d, nil
+}
+
+// EntityContact holds minimal display identity for admin ride enrichment.
+type EntityContact struct {
+	Name   string
+	Mobile string
+}
+
+func (s *Store) findContactsByIDs(ctx context.Context, table string, idList []string) (map[string]EntityContact, error) {
+	valid := make([]string, 0, len(idList))
+	seen := make(map[string]struct{}, len(idList))
+	for _, id := range idList {
+		if ids.IsValid(id) {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				valid = append(valid, id)
+			}
+		}
+	}
+	out := make(map[string]EntityContact, len(valid))
+	if len(valid) == 0 {
+		return out, nil
+	}
+	q := fmt.Sprintf(`SELECT id::text, COALESCE(name, ''), COALESCE(mobile, '') FROM %s WHERE id = ANY($1::uuid[])`, table)
+	rows, err := s.pool.Query(ctx, q, valid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name, mobile string
+		if err := rows.Scan(&id, &name, &mobile); err != nil {
+			return nil, err
+		}
+		out[id] = EntityContact{Name: name, Mobile: mobile}
+	}
+	return out, rows.Err()
+}
+
+// FindUserContactsByIDs batch-fetches name and mobile for multiple users in 1 query.
+func (s *Store) FindUserContactsByIDs(ctx context.Context, idList []string) (map[string]EntityContact, error) {
+	return s.findContactsByIDs(ctx, "users", idList)
+}
+
+// FindDriverContactsByIDs batch-fetches name and mobile for multiple drivers in 1 query.
+func (s *Store) FindDriverContactsByIDs(ctx context.Context, idList []string) (map[string]EntityContact, error) {
+	return s.findContactsByIDs(ctx, "drivers", idList)
 }
 
 func (s *Store) GetDriverFCMToken(ctx context.Context, driverID string) (*string, error) {
@@ -1791,9 +1839,11 @@ func (s *Store) ListHospitalStaffRoles(ctx context.Context, hospitalID string) (
 	for rows.Next() {
 		var sr HospitalStaffRole
 		var desc *string
-		if err := rows.Scan(&sr.ID, &sr.HospitalID, &sr.CreatedByMDID, &sr.Name, &desc, &sr.Active, &sr.CreatedAt, &sr.UpdatedAt); err != nil {
+		var createdBy sql.NullString
+		if err := rows.Scan(&sr.ID, &sr.HospitalID, &createdBy, &sr.Name, &desc, &sr.Active, &sr.CreatedAt, &sr.UpdatedAt); err != nil {
 			return nil, err
 		}
+		sr.CreatedByMDID = createdBy.String
 		sr.Description = desc
 		list = append(list, sr)
 	}
@@ -1810,12 +1860,14 @@ func (s *Store) FindHospitalStaffRoleByID(ctx context.Context, id string) (*Hosp
 	row := s.pool.QueryRow(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, description, active, created_at, updated_at FROM hospital_staff_roles WHERE id=$1::uuid`, id)
 	var sr HospitalStaffRole
 	var desc *string
-	if err := row.Scan(&sr.ID, &sr.HospitalID, &sr.CreatedByMDID, &sr.Name, &desc, &sr.Active, &sr.CreatedAt, &sr.UpdatedAt); err != nil {
+	var createdBy sql.NullString
+	if err := row.Scan(&sr.ID, &sr.HospitalID, &createdBy, &sr.Name, &desc, &sr.Active, &sr.CreatedAt, &sr.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	sr.CreatedByMDID = createdBy.String
 	sr.Description = desc
 	return &sr, nil
 }
@@ -1940,4 +1992,230 @@ func (s *Store) UpdateAmbulanceAttendant(ctx context.Context, a *AmbulanceAttend
 	_, err := s.pool.Exec(ctx, `UPDATE ambulance_attendants SET name=$2, mobile=$3, assigned_driver_id=$4::uuid, jwt_token=$5, fcm_token=$6, active=$7 WHERE id=$1::uuid`,
 		a.ID, a.Name, a.Mobile, a.AssignedDriverID, a.JWTToken, a.FCMToken, a.Active)
 	return err
+}
+
+// Pool exposes the underlying pgxpool for atomic cross-table cleanup transactions.
+func (s *Store) Pool() *pgxpool.Pool {
+	return s.pool
+}
+
+// DeleteUserPermanently removes a passenger account along with its OTP rows,
+// unused personal promo offers, and uncredited referral records, and revokes all sessions.
+func (s *Store) DeleteUserPermanently(ctx context.Context, userID, mobile string) error {
+	if !ids.IsValid(userID) {
+		return fmt.Errorf("invalid id: %s", userID)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked=true, revoked_at=now(), revoked_reason='account_deleted', fcm_token=NULL WHERE user_id=$1 AND revoked=false`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM offers WHERE user_id=$1`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM referral_records WHERE (referrer_id=$1 AND referrer_credited=false) OR (referee_id=$1 AND referee_credited=false)`, userID); err != nil {
+		return err
+	}
+	if mobile != "" {
+		if _, err := tx.Exec(ctx, `DELETE FROM auth_otp WHERE number=$1`, mobile); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM otp_attempts WHERE mobile=$1`, mobile); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id=$1::uuid`, userID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// DeleteDriverPermanently removes a verified driver account, scrubs wallet bank
+// account numbers from historical ledger entries, detaches mobile ambulance links,
+// cleans uncredited referrals and OTP rows, and revokes all refresh tokens.
+func (s *Store) DeleteDriverPermanently(ctx context.Context, driverID, mobile string) error {
+	if !ids.IsValid(driverID) {
+		return fmt.Errorf("invalid id: %s", driverID)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked=true, revoked_at=now(), revoked_reason='account_deleted', fcm_token=NULL WHERE user_id=$1 AND revoked=false`, driverID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE wallet_transactions SET account_no='' WHERE driver_id=$1 AND account_no <> ''`, driverID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM referral_records WHERE (referrer_id=$1 AND referrer_credited=false) OR (referee_id=$1 AND referee_credited=false)`, driverID); err != nil {
+		return err
+	}
+	if mobile != "" {
+		if _, err := tx.Exec(ctx, `DELETE FROM md_ambulance_drivers WHERE driver_mobile=$1`, mobile); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM auth_otp WHERE number=$1`, mobile); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM otp_attempts WHERE mobile=$1`, mobile); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM drivers WHERE id=$1::uuid`, driverID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// DeleteUnverifiedDriverPermanently removes an onboarding/pending/rejected driver and revokes tokens.
+func (s *Store) DeleteUnverifiedDriverPermanently(ctx context.Context, driverID, mobile string) error {
+	if !ids.IsValid(driverID) {
+		return fmt.Errorf("invalid id: %s", driverID)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked=true, revoked_at=now(), revoked_reason='account_deleted', fcm_token=NULL WHERE user_id=$1 AND revoked=false`, driverID); err != nil {
+		return err
+	}
+	if mobile != "" {
+		if _, err := tx.Exec(ctx, `DELETE FROM auth_otp WHERE number=$1`, mobile); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM otp_attempts WHERE mobile=$1`, mobile); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM unverified_drivers WHERE id=$1::uuid`, driverID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// DeleteAttendantPermanently removes a paramedic account by ID and revokes tokens.
+func (s *Store) DeleteAttendantPermanently(ctx context.Context, attendantID, mobile string) error {
+	if !ids.IsValid(attendantID) {
+		return fmt.Errorf("invalid id: %s", attendantID)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked=true, revoked_at=now(), revoked_reason='account_deleted', fcm_token=NULL WHERE user_id=$1 AND revoked=false`, attendantID); err != nil {
+		return err
+	}
+	if mobile != "" {
+		if _, err := tx.Exec(ctx, `DELETE FROM auth_otp WHERE number=$1`, mobile); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM otp_attempts WHERE mobile=$1`, mobile); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM ambulance_attendants WHERE id=$1::uuid`, attendantID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// CountActiveHospitalRides returns active rides linked to hospitalID.
+func (s *Store) CountActiveHospitalRides(ctx context.Context, hospitalID string) (int, error) {
+	if !ids.IsValid(hospitalID) {
+		return 0, fmt.Errorf("invalid hospital id: %s", hospitalID)
+	}
+	var count int
+	err := s.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM rides WHERE hospital_id=$1::uuid AND status IN ('SEARCHING','ASSIGNED','ARRIVED','IN_PROGRESS')`,
+		hospitalID,
+	).Scan(&count)
+	return count, err
+}
+
+// DeleteHospitalMDPermanently deletes a hospital MD account. When closeHospital is true,
+// it also revokes all hospital staff refresh tokens and removes the hospital + pending application.
+func (s *Store) DeleteHospitalMDPermanently(ctx context.Context, md *HospitalMD, closeHospital bool, staffIDs []string) error {
+	if md == nil || !ids.IsValid(md.ID) {
+		return fmt.Errorf("invalid hospital md")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked=true, revoked_at=now(), revoked_reason='account_deleted', fcm_token=NULL WHERE user_id=$1 AND revoked=false`, md.ID); err != nil {
+		return err
+	}
+	if closeHospital && md.HospitalID != nil && ids.IsValid(*md.HospitalID) {
+		for _, sid := range staffIDs {
+			if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked=true, revoked_at=now(), revoked_reason='hospital_deleted', fcm_token=NULL WHERE user_id=$1 AND revoked=false`, sid); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM hospitals WHERE id=$1::uuid`, *md.HospitalID); err != nil {
+			return err
+		}
+	}
+	if md.Mobile != "" {
+		if _, err := tx.Exec(ctx, `DELETE FROM auth_otp WHERE number=$1`, md.Mobile); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM otp_attempts WHERE mobile=$1`, md.Mobile); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM hospital_mds WHERE id=$1::uuid`, md.ID); err != nil {
+		return err
+	}
+	if md.HospitalPendingID != nil && ids.IsValid(*md.HospitalPendingID) {
+		var otherMDs int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM hospital_mds WHERE hospital_pending_id=$1::uuid`, *md.HospitalPendingID).Scan(&otherMDs); err != nil {
+			return err
+		}
+		if otherMDs == 0 {
+			if _, err := tx.Exec(ctx, `DELETE FROM pending_hospitals WHERE id=$1::uuid`, *md.HospitalPendingID); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// DeleteAdminPermanently deletes an admin account and revokes all refresh tokens & OTP rows.
+func (s *Store) DeleteAdminPermanently(ctx context.Context, adminID, mobile string) error {
+	if !ids.IsValid(adminID) {
+		return fmt.Errorf("invalid admin id: %s", adminID)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked=true, revoked_at=now(), revoked_reason='account_deleted', fcm_token=NULL WHERE user_id=$1 AND revoked=false`, adminID); err != nil {
+		return err
+	}
+	if mobile != "" {
+		if _, err := tx.Exec(ctx, `DELETE FROM auth_otp WHERE number=$1`, mobile); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM otp_attempts WHERE mobile=$1`, mobile); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM admins WHERE id=$1::uuid`, adminID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

@@ -18,7 +18,16 @@ func NewRegionHandler(rs *pricing.RegionStore, ss *pricing.SettingsStore) *Regio
 }
 
 func (h *RegionHandler) HandleListRegions(w http.ResponseWriter, r *http.Request) {
-	list, err := h.Regions.ListRegions(r.Context())
+	if r.URL.Query().Get("include_cells") == "true" {
+		list, err := h.Regions.ListRegions(r.Context())
+		if err != nil {
+			response.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		response.Success(w, http.StatusOK, map[string]interface{}{"regions": list})
+		return
+	}
+	list, err := h.Regions.ListRegionSummaries(r.Context())
 	if err != nil {
 		response.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -178,6 +187,55 @@ func (h *RegionHandler) HandleGetRegionPrice(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	response.Success(w, http.StatusOK, p)
+}
+
+// HandleGetRegionPricesAll returns all direct and parent-inherited fare overrides
+// for a region in a single response, replacing N per-ambulance-type round-trips.
+func (h *RegionHandler) HandleGetRegionPricesAll(w http.ResponseWriter, r *http.Request) {
+	regionID := r.URL.Query().Get("region_id")
+	if regionID == "" {
+		response.Error(w, "region_id required", http.StatusBadRequest)
+		return
+	}
+	direct, err := h.Regions.ListRegionPrices(r.Context(), regionID)
+	if err != nil {
+		response.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make(map[string]interface{}, len(direct))
+	for _, p := range direct {
+		out[p.AmbTypeID] = map[string]interface{}{
+			"mode":  "direct",
+			"price": p,
+		}
+	}
+
+	// Walk parent chain for any unoverridden types.
+	visited := map[string]bool{regionID: true}
+	currID := regionID
+	for {
+		reg, rerr := h.Regions.GetRegion(r.Context(), currID)
+		if rerr != nil || reg == nil || reg.ParentID == nil || *reg.ParentID == "" || visited[*reg.ParentID] {
+			break
+		}
+		parentID := *reg.ParentID
+		visited[parentID] = true
+		parentPrices, perr := h.Regions.ListRegionPrices(r.Context(), parentID)
+		if perr == nil {
+			for _, pp := range parentPrices {
+				if _, exists := out[pp.AmbTypeID]; !exists {
+					out[pp.AmbTypeID] = map[string]interface{}{
+						"mode":           "inherited",
+						"price":          pp,
+						"inherited_from": parentID,
+					}
+				}
+			}
+		}
+		currID = parentID
+	}
+
+	response.Success(w, http.StatusOK, map[string]interface{}{"prices": out})
 }
 
 // HandleGetSurchargeSettings returns the global SOS/night percent-extra

@@ -38,6 +38,7 @@ import (
 	"ambigo-backend/internal/ride"
 	"ambigo-backend/internal/safety"
 	"ambigo-backend/internal/storage"
+	"ambigo-backend/internal/realtime"
 	"ambigo-backend/internal/telephony"
 	"ambigo-backend/internal/translation"
 	"ambigo-backend/internal/websocket"
@@ -110,6 +111,7 @@ func main() {
 
 	// 4. Setup Interfaces (Live State)
 	locationStore := location.NewMemoryStore()
+	locationStore.SetPresenceTTL(time.Duration(appConfig.DriverPresenceTTLSec) * time.Second)
 	locationStore.StartCleanupWorker() // Start background sweeper
 
 	// Initialize Stores — single Postgres pool (replaces 4 Mongo DBs)
@@ -136,9 +138,11 @@ func main() {
 
 	// Re-arm the session gate from persistent state so a backend restart does
 	// not let stale-session connections slip back in for their JWT's lifetime.
+	var sessionSeed map[string]string
 	if seed, err := authStore.CurrentSessions(context.Background()); err != nil {
 		log.Warn().Err(err).Msg("Failed to seed current sessions")
 	} else if len(seed) > 0 {
+		sessionSeed = seed
 		wsManager.SeedCurrentSessions(seed)
 		log.Info().Int("sessions", len(seed)).Msg("Seeded current sessions from database")
 	}
@@ -161,6 +165,7 @@ func main() {
 	matcher.RadiusKm = appConfig.DispatchRadiusKm
 	matcher.SetHospitalDeps(adminStore, authStore)
 	dispatcher := dispatch.NewDispatcher(matcher, rideStore, eventBus, wsManager)
+	dispatcher.OfferStore = rideStore
 	dispatcher.MaxCandidates = appConfig.DispatchMaxCandidates
 	dispatcher.RadiusKm = appConfig.DispatchRadiusKm
 	dispatcher.OfferTimeoutSec = appConfig.DispatchOfferTimeoutSec
@@ -260,6 +265,7 @@ func main() {
 	feedbackHandler := handlers.NewFeedbackHandler(feedbackStore, authStore)
 	referralHandler := handlers.NewReferralHandler(referralStore, referralService)
 	mdAmbulanceHandler := handlers.NewMDAmbulanceHandler(adminStore, authStore, eventBus)
+	accountDeleteHandler := handlers.NewAccountDeleteHandler(authStore, adminStore, hospitalStore, rideStore, paymentStore, walletStore, locationStore, storageService, eventBus)
 
 	// Subscribe EventBus Subscribers
 	websocket.NewWSNotifier(wsManager).SubscribeTo(eventBus)
@@ -269,10 +275,15 @@ func main() {
 	eventbus.NewMetricsCollector().SubscribeTo(eventBus)
 	eventbus.NewCacheInvalidator(counterStore).SubscribeTo(eventBus)
 	eventbus.NewAuditLogger(auditStore).SubscribeTo(eventBus)
+	var realtimeHub *realtime.Hub
 	safety.NewAlertRecorder(safetyAlertStore, func() {
 		wsManager.BroadcastToRole("admin", websocket.EventSafetyAlertUpdated, map[string]bool{"refresh": true})
+		if realtimeHub != nil {
+			realtimeHub.PublishToAdmin("safety", websocket.EventSafetyAlertUpdated, map[string]bool{"refresh": true})
+		}
 	}).SubscribeTo(eventBus)
 	eventbus.NewAnalyticsTracker().SubscribeTo(eventBus)
+	adminStatsHandler.SubscribeTo(eventBus)
 
 	// Analytics shipper (Axiom today; BigQuery next) — enabled by a token.
 	// The Sink interface keeps provider swaps to one new file + config.
@@ -317,6 +328,32 @@ func main() {
 	adminAllowedRoles := []string{"super_admin", "admin", ""}
 	requireAdminRole := func(allowedRoles []string, next http.HandlerFunc) http.Handler {
 		return jwtAuth(middleware.RequireRole("admin", middleware.RequireAdminPermission(allowedRoles, next)))
+	}
+
+	// Embedded Centrifuge realtime hub for mobile clients and ops console
+	realtimeHub, err = realtime.NewHub(realtime.HubConfig{
+		JWTSecret:       appConfig.JWTSecret,
+		JWTOpts:         jwtOpts,
+		ExpectedAPIKey:  appConfig.APIKey,
+		RideStore:       rideStore,
+		AttendantLookup: authStore,
+		LocStore:        locationStore,
+		WSManager:       wsManager,
+		DeclineHandler:  dispatcher,
+	})
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to start Centrifuge hub")
+	}
+	if len(sessionSeed) > 0 {
+		realtimeHub.SeedCurrentSessions(sessionSeed)
+	}
+	realtime.NewCentrifugeNotifier(realtimeHub, locationStore).SubscribeTo(eventBus)
+	hospitalDashboardHandler.Realtime = realtimeHub
+	adminSafetyHandler.Realtime = realtimeHub
+	driverRealtimeHandler := &handlers.DriverRealtimeHandler{
+		LocStore:   locationStore,
+		WSManager:  wsManager,
+		OfferStore: rideStore,
 	}
 
 	// Rate limiters
@@ -428,10 +465,11 @@ func main() {
 		})
 	})
 
-	// WebSocket Endpoint (Needs Auth?)
+	// WebSocket Endpoints: legacy /ws for portals + Centrifuge /connection/websocket for mobile apps
 	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
 		handlers.ServeWS(wsManager, appConfig, w, r)
 	})
+	mux.Handle("GET /connection/websocket", realtimeHub.WebsocketHandler())
 
 	// Shared Endpoints
 	mux.Handle("POST /api/v2/shared/call/mask", jwtAuth(http.HandlerFunc(sharedHandler.HandleCallMask)))
@@ -490,6 +528,8 @@ func main() {
 	// V8: Token refresh, V4: Logout, V18: Sessions
 	mux.HandleFunc("POST /api/v2/auth/refresh", middleware.RateLimit(authHandler.HandleRefreshToken, refreshIPLimiter))
 	mux.Handle("POST /api/v2/auth/logout", jwtAuth(http.HandlerFunc(authHandler.HandleLogout)))
+	mux.Handle("POST /api/v2/auth/delete-account/preflight", jwtAuth(http.HandlerFunc(accountDeleteHandler.HandleDeleteAccountPreflight)))
+	mux.Handle("POST /api/v2/auth/delete-account", jwtAuth(http.HandlerFunc(accountDeleteHandler.HandleDeleteAccount)))
 	mux.Handle("POST /api/v2/auth/sessions", jwtAuth(http.HandlerFunc(authHandler.HandleListSessions)))
 	mux.Handle("POST /api/v2/auth/sessions/revoke", jwtAuth(http.HandlerFunc(authHandler.HandleRevokeSession)))
 
@@ -503,6 +543,8 @@ func main() {
 	// V10: driver/profile and driver/fcm allow both driver and unvrf_driver roles
 	mux.Handle("POST /api/v2/driver/profile", requireDriverOrUnvrf(profileHandler.HandleGetDriverProfile))
 	mux.Handle("POST /api/v2/driver/fcm", requireDriverOrUnvrf(profileHandler.HandleUpdateDriverFCM))
+	mux.Handle("POST /api/v2/driver/status", requireDriverOrUnvrf(driverRealtimeHandler.HandleDriverStatus))
+	mux.Handle("POST /api/v2/driver/offers/active", requireDriverOrUnvrf(driverRealtimeHandler.HandleActiveOffers))
 
 	// Verification & Media Endpoints (Protected)
 	mux.Handle("POST /api/v2/driver/verification/check", jwtAuth(http.HandlerFunc(verificationHandler.HandleCheckVerification)))
@@ -536,6 +578,7 @@ func main() {
 	mux.Handle("DELETE /api/v2/admin/regions/{id}", requireAdmin(http.HandlerFunc(regionHandler.HandleDeleteRegion)))
 	mux.Handle("POST /api/v2/admin/regions/prices", requireAdmin(http.HandlerFunc(regionHandler.HandleUpsertRegionPrice)))
 	mux.Handle("GET /api/v2/admin/regions/price", requireAdmin(http.HandlerFunc(regionHandler.HandleGetRegionPrice)))
+	mux.Handle("GET /api/v2/admin/regions/prices/all", requireAdmin(http.HandlerFunc(regionHandler.HandleGetRegionPricesAll)))
 	// Global surcharge settings (SOS % + night %)
 	mux.Handle("GET /api/v2/admin/pricing/settings", requireAdmin(http.HandlerFunc(regionHandler.HandleGetSurchargeSettings)))
 	mux.Handle("POST /api/v2/admin/pricing/settings", requireAdmin(http.HandlerFunc(regionHandler.HandleUpsertSurchargeSettings)))
@@ -574,6 +617,7 @@ func main() {
 	mux.Handle("POST /api/v2/admin/rides/list", requireAdmin(http.HandlerFunc(adminHandler.HandleListRides)))
 	mux.Handle("POST /api/v2/admin/rides/completed/list", requireAdmin(http.HandlerFunc(adminHandler.HandleListCompletedRides)))
 	mux.Handle("POST /api/v2/admin/rides/ongoing/list", requireAdmin(http.HandlerFunc(adminHandler.HandleListOngoingRides)))
+	mux.Handle("GET /api/v2/admin/rides/ongoing/count", requireAdmin(http.HandlerFunc(adminHandler.HandleCountOngoingRides)))
 	// Admin: Ambulance Type Update
 	mux.Handle("POST /api/v2/admin/ambulance/types/update", requireAdmin(http.HandlerFunc(adminHandler.HandleUpdateAmbulanceType)))
 	mux.Handle("POST /api/v2/admin/feedback/list", requireAdmin(http.HandlerFunc(feedbackHandler.HandleAdminListFeedback)))
@@ -697,14 +741,17 @@ func main() {
 			if _, err := walletStore.CleanupOldEvents(ctx); err != nil {
 				log.Error().Err(err).Msg("processed_events cleanup failed")
 			}
+			if _, err := rideStore.CleanupExpiredOffers(ctx); err != nil {
+				log.Error().Err(err).Msg("ride_offers cleanup failed")
+			}
 			cancel()
 		}
 	}()
 
-	// Apply API key auth + global rate limiter to all routes except /metrics, /health, and /ws
+	// Apply API key auth + global rate limiter to all routes except /metrics, /health, /ws, and /connection/websocket
 	protected := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		if path == "/metrics" || path == "/api/v1/health" || path == "/ws" || path == "/api/v2/payment/webhook/razorpay" || path == "/api/v2/payout/webhook/zwitch" || path == "/payment/driver/complete-pending-transaction" || path == "/payment/driver/verify-account-details" {
+		if path == "/metrics" || path == "/api/v1/health" || path == "/ws" || path == "/connection/websocket" || path == "/api/v2/payment/webhook/razorpay" || path == "/api/v2/payout/webhook/zwitch" || path == "/payment/driver/complete-pending-transaction" || path == "/payment/driver/verify-account-details" {
 			mux.ServeHTTP(w, r)
 			return
 		}
@@ -736,6 +783,10 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+
+	if err := realtimeHub.Shutdown(ctx); err != nil {
+		log.Error().Err(err).Msg("Centrifuge hub shutdown error")
+	}
 
 	if err := server.Shutdown(ctx); err != nil {
 		log.Error().Err(err).Msg("HTTP server forced shutdown")

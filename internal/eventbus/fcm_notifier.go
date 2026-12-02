@@ -78,6 +78,32 @@ func (n *FCMNotifier) subscribeWithPool(bus *InMemoryBus, channel string, handle
 	}
 }
 
+// lookupFCMToken fetches the active FCM token for a user or driver and logs
+// failures or missing tokens instead of silently dropping the notification.
+func (n *FCMNotifier) lookupFCMToken(ctx context.Context, role, recipientID, event string) (string, bool) {
+	var (
+		token *string
+		err   error
+	)
+	switch role {
+	case "user":
+		token, err = n.authStore.GetUserFCMToken(ctx, recipientID)
+	case "driver":
+		token, err = n.authStore.GetDriverFCMToken(ctx, recipientID)
+	default:
+		return "", false
+	}
+	if err != nil {
+		logger.Log.Warn().Err(err).Str("role", role).Str("recipient_id", recipientID).Str("event", event).Msg("Failed to fetch FCM token, skipping push")
+		return "", false
+	}
+	if token == nil || *token == "" {
+		logger.Log.Warn().Str("role", role).Str("recipient_id", recipientID).Str("event", event).Msg("No FCM token registered, skipping push")
+		return "", false
+	}
+	return *token, true
+}
+
 func (n *FCMNotifier) handleRideOffered(payload []byte) {
 	var p RideDriverOfferedPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
@@ -183,8 +209,8 @@ func (n *FCMNotifier) handleRideAccepted(payload []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	token, err := n.authStore.GetUserFCMToken(ctx, p.UserID)
-	if err != nil || token == nil || *token == "" {
+	token, ok := n.lookupFCMToken(ctx, "user", p.UserID, "ride:accepted")
+	if !ok {
 		return
 	}
 
@@ -196,7 +222,7 @@ func (n *FCMNotifier) handleRideAccepted(payload []byte) {
 		"body":      "Your driver is on the way to your pickup point.",
 	}
 
-	if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+	if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 		logger.Log.Error().Err(err).Str("user_id", p.UserID).Msg("Ride accepted FCM push failed for user")
 	}
 }
@@ -216,8 +242,8 @@ func (n *FCMNotifier) handleRideArrived(payload []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	token, err := n.authStore.GetUserFCMToken(ctx, p.UserID)
-	if err != nil || token == nil || *token == "" {
+	token, ok := n.lookupFCMToken(ctx, "user", p.UserID, "ride:arrived")
+	if !ok {
 		return
 	}
 
@@ -228,7 +254,7 @@ func (n *FCMNotifier) handleRideArrived(payload []byte) {
 		"body":    "Your driver has reached the pickup point.",
 	}
 
-	if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+	if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 		logger.Log.Error().Err(err).Str("user_id", p.UserID).Msg("Ride arrived FCM push failed for user")
 	}
 }
@@ -248,8 +274,8 @@ func (n *FCMNotifier) handleRideStarted(payload []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	token, err := n.authStore.GetUserFCMToken(ctx, p.UserID)
-	if err != nil || token == nil || *token == "" {
+	token, ok := n.lookupFCMToken(ctx, "user", p.UserID, "ride:started")
+	if !ok {
 		return
 	}
 
@@ -260,7 +286,7 @@ func (n *FCMNotifier) handleRideStarted(payload []byte) {
 		"body":    "Your ride has started. Have a safe ride!",
 	}
 
-	if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+	if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 		logger.Log.Error().Err(err).Str("user_id", p.UserID).Msg("Ride started FCM push failed for user")
 	}
 }
@@ -283,8 +309,8 @@ func (n *FCMNotifier) handleRideDestinationChanged(payload []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	token, err := n.authStore.GetUserFCMToken(ctx, p.UserID)
-	if err != nil || token == nil || *token == "" {
+	token, ok := n.lookupFCMToken(ctx, "user", p.UserID, "ride:destination_changed")
+	if !ok {
 		return
 	}
 
@@ -304,7 +330,7 @@ func (n *FCMNotifier) handleRideDestinationChanged(payload []byte) {
 		"body":          body,
 	}
 
-	if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+	if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 		logger.Log.Error().Err(err).Str("user_id", p.UserID).Msg("Destination changed FCM push failed for user")
 	}
 
@@ -313,11 +339,11 @@ func (n *FCMNotifier) handleRideDestinationChanged(payload []byte) {
 	if p.DriverID == "" {
 		return
 	}
-	dToken, dErr := n.authStore.GetDriverFCMToken(ctx, p.DriverID)
-	if dErr != nil || dToken == nil || *dToken == "" {
+	dToken, dOk := n.lookupFCMToken(ctx, "driver", p.DriverID, "ride:destination_changed")
+	if !dOk {
 		return
 	}
-	if err := n.fcmClient.SendVisibleDataMessage(ctx, *dToken, data); err != nil {
+	if err := n.fcmClient.SendVisibleDataMessage(ctx, dToken, data); err != nil {
 		logger.Log.Error().Err(err).Str("driver_id", p.DriverID).Msg("Destination changed FCM push failed for driver")
 	}
 }
@@ -337,8 +363,8 @@ func (n *FCMNotifier) handleRideCompleted(payload []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	token, err := n.authStore.GetUserFCMToken(ctx, p.UserID)
-	if err != nil || token == nil || *token == "" {
+	token, ok := n.lookupFCMToken(ctx, "user", p.UserID, "ride:completed")
+	if !ok {
 		return
 	}
 
@@ -355,7 +381,7 @@ func (n *FCMNotifier) handleRideCompleted(payload []byte) {
 		"body":             fmt.Sprintf("Ride completed. Total fare ₹%.2f.", p.FinalAmount),
 	}
 
-	if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+	if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 		logger.Log.Error().Err(err).Str("user_id", p.UserID).Msg("Ride completed FCM push failed for user")
 	}
 }
@@ -376,8 +402,8 @@ func (n *FCMNotifier) handleRideCancelled(payload []byte) {
 		if p.UserID == "" {
 			return
 		}
-		token, err := n.authStore.GetUserFCMToken(ctx, p.UserID)
-		if err != nil || token == nil || *token == "" {
+		token, ok := n.lookupFCMToken(ctx, "user", p.UserID, "ride:cancelled:driver_cancelled")
+		if !ok {
 			return
 		}
 		data := map[string]string{
@@ -386,15 +412,15 @@ func (n *FCMNotifier) handleRideCancelled(payload []byte) {
 			"title":   "Driver cancelled the ride",
 			"body":    "We are finding you another ride, please wait.",
 		}
-		if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+		if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 			logger.Log.Error().Err(err).Str("user_id", p.UserID).Msg("Ride cancelled FCM push failed for user")
 		}
 	case "user_cancelled":
 		if p.DriverID == "" {
 			return
 		}
-		token, err := n.authStore.GetDriverFCMToken(ctx, p.DriverID)
-		if err != nil || token == nil || *token == "" {
+		token, ok := n.lookupFCMToken(ctx, "driver", p.DriverID, "ride:cancelled:user_cancelled")
+		if !ok {
 			return
 		}
 		data := map[string]string{
@@ -403,15 +429,15 @@ func (n *FCMNotifier) handleRideCancelled(payload []byte) {
 			"title":   "Ride cancelled by user",
 			"body":    "The rider has cancelled the ride.",
 		}
-		if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+		if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 			logger.Log.Error().Err(err).Str("driver_id", p.DriverID).Msg("Ride cancelled FCM push failed for driver")
 		}
 	case "no_drivers", "all_drivers_exhausted":
 		if p.UserID == "" {
 			return
 		}
-		token, err := n.authStore.GetUserFCMToken(ctx, p.UserID)
-		if err != nil || token == nil || *token == "" {
+		token, ok := n.lookupFCMToken(ctx, "user", p.UserID, "ride:cancelled:"+p.Reason)
+		if !ok {
 			return
 		}
 		data := map[string]string{
@@ -420,7 +446,7 @@ func (n *FCMNotifier) handleRideCancelled(payload []byte) {
 			"title":   "No drivers found",
 			"body":    "No drivers available right now. Please try again in a few minutes.",
 		}
-		if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+		if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 			logger.Log.Error().Err(err).Str("user_id", p.UserID).Msg("No drivers FCM push failed for user")
 		}
 	}
@@ -503,19 +529,8 @@ func (n *FCMNotifier) handleReferralCredited(payload []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	var token *string
-	var err error
-
-	switch p.RecipientRole {
-	case "driver":
-		token, err = n.authStore.GetDriverFCMToken(ctx, p.RecipientID)
-	case "user":
-		token, err = n.authStore.GetUserFCMToken(ctx, p.RecipientID)
-	default:
-		return
-	}
-
-	if err != nil || token == nil || *token == "" {
+	token, ok := n.lookupFCMToken(ctx, p.RecipientRole, p.RecipientID, "referral:credited")
+	if !ok {
 		return
 	}
 
@@ -541,7 +556,7 @@ func (n *FCMNotifier) handleReferralCredited(payload []byte) {
 		"body":  body,
 	}
 
-	if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+	if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 		logger.Log.Error().Err(err).Str("recipient_id", p.RecipientID).Msg("Referral FCM push failed")
 	}
 }
@@ -557,8 +572,8 @@ func (n *FCMNotifier) handleSafetyStoppedWarn(payload []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	token, err := n.authStore.GetDriverFCMToken(ctx, p.DriverID)
-	if err != nil || token == nil || *token == "" {
+	token, ok := n.lookupFCMToken(ctx, "driver", p.DriverID, "safety:stopped_warning")
+	if !ok {
 		return
 	}
 	data := map[string]string{
@@ -572,7 +587,7 @@ func (n *FCMNotifier) handleSafetyStoppedWarn(payload []byte) {
 		"title":           "Are you stopped?",
 		"body":            fmt.Sprintf("Stopped %d min on trip #%s — tap OK if all good.", p.StoppedMinutes, p.RideRef),
 	}
-	if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, data); err != nil {
+	if err := n.fcmClient.SendVisibleDataMessage(ctx, token, data); err != nil {
 		logger.Log.Error().Err(err).Str("driver_id", p.DriverID).Msg("Stopped-warning FCM push failed for driver")
 	}
 }
@@ -622,14 +637,14 @@ func (n *FCMNotifier) handleSafetyStoppedAlarm(payload []byte) {
 		"is_sos":          "true",
 	}
 
-	if token, err := n.authStore.GetDriverFCMToken(ctx, p.DriverID); err == nil && token != nil && *token != "" {
-		if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, base); err != nil {
+	if token, ok := n.lookupFCMToken(ctx, "driver", p.DriverID, "safety:stopped_emergency"); ok {
+		if err := n.fcmClient.SendVisibleDataMessage(ctx, token, base); err != nil {
 			logger.Log.Error().Err(err).Str("driver_id", p.DriverID).Msg("Stopped-emergency FCM push failed for driver")
 		}
 	}
 	if p.UserID != "" {
-		if token, err := n.authStore.GetUserFCMToken(ctx, p.UserID); err == nil && token != nil && *token != "" {
-			if err := n.fcmClient.SendVisibleDataMessage(ctx, *token, base); err != nil {
+		if token, ok := n.lookupFCMToken(ctx, "user", p.UserID, "safety:stopped_emergency"); ok {
+			if err := n.fcmClient.SendVisibleDataMessage(ctx, token, base); err != nil {
 				logger.Log.Error().Err(err).Str("user_id", p.UserID).Msg("Stopped-emergency FCM push failed for user")
 			}
 		}

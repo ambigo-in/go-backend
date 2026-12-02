@@ -20,6 +20,7 @@ const (
 	ChannelAuthDriverApproved   = "auth:driver_approved"
 	ChannelAuthSessionReplaced  = "auth:session_replaced"
 	ChannelAuthLoggedOut        = "auth:logged_out"
+	ChannelAuthAccountDeleted   = "auth:account_deleted"
 	ChannelPaymentCompleted     = "payment:completed"
 	ChannelWalletWithdrawal     = "wallet:withdrawal"
 	ChannelDriverLocationUpdate = "driver:location_updated"
@@ -258,6 +259,14 @@ type AuthLoggedOutPayload struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
+// AuthAccountDeletedPayload is published when an account is permanently deleted.
+// Contains no PII (no mobile/name/email).
+type AuthAccountDeletedPayload struct {
+	UserID    string `json:"user_id"`
+	Role      string `json:"role"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
 // PaymentCompletedPayload is published when a payment is processed
 type PaymentCompletedPayload struct {
 	PaymentID string  `json:"payment_id"`
@@ -413,7 +422,7 @@ func AnalyticsChannels() []string {
 		ChannelRideDestinationChanged, ChannelRideConditionUpdated,
 		ChannelAuthOTPRequested, ChannelAuthUserRegistered, ChannelAuthUserLoggedIn,
 		ChannelAuthDriverCreated, ChannelAuthDriverLoggedIn, ChannelAuthDriverApproved,
-		ChannelAuthSessionReplaced, ChannelAuthLoggedOut,
+		ChannelAuthSessionReplaced, ChannelAuthLoggedOut, ChannelAuthAccountDeleted,
 		ChannelPaymentCompleted, ChannelWalletWithdrawal,
 		ChannelAdminAmbTypeCreated, ChannelAdminAmbTypeDeleted,
 		ChannelAdminHospitalAdded, ChannelAdminHospitalUpdated, ChannelAdminHospitalDeleted,

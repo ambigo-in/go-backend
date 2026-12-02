@@ -44,6 +44,22 @@ type Region struct {
 	Source      string     `json:"source,omitempty"`
 }
 
+// RegionSummary is a low-egress representation of a pricing region that
+// transmits only the H3 cell count instead of the full up-to-20k-element array.
+type RegionSummary struct {
+	ID          string     `json:"_id"`
+	Name        string     `json:"name"`
+	OsmType     string     `json:"osm_type,omitempty"`
+	OsmID       int64      `json:"osm_id"`
+	DisplayName string     `json:"display_name,omitempty"`
+	CellCount   int        `json:"cell_count"`
+	CellRes     int        `json:"cell_res"`
+	FetchedAt   *time.Time `json:"fetched_at,omitempty"`
+	Level       string     `json:"level,omitempty"`
+	ParentID    *string    `json:"parent_id,omitempty"`
+	Source      string     `json:"source,omitempty"`
+}
+
 const regionCols = `id::text, name, COALESCE(osm_type,''), osm_id, COALESCE(display_name,''), cells, cell_res, fetched_at, COALESCE(level,''), parent_id::text, COALESCE(source,'')`
 
 func scanRegion(row pgx.Row) (*Region, error) {
@@ -331,6 +347,29 @@ func (s *RegionStore) ListRegions(ctx context.Context) ([]Region, error) {
 	return out, rows.Err()
 }
 
+// ListRegionSummaries returns all regions with array_length(cells, 1) instead
+// of the full H3 cell array, drastically reducing database egress for UI tables.
+func (s *RegionStore) ListRegionSummaries(ctx context.Context) ([]RegionSummary, error) {
+	const q = `SELECT id::text, name, COALESCE(osm_type,''), osm_id, COALESCE(display_name,''), COALESCE(array_length(cells, 1), 0), cell_res, fetched_at, COALESCE(level,''), parent_id::text, COALESCE(source,'') FROM pricing_regions ORDER BY name`
+	rows, err := s.pool.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RegionSummary
+	for rows.Next() {
+		var r RegionSummary
+		if err := rows.Scan(&r.ID, &r.Name, &r.OsmType, &r.OsmID, &r.DisplayName, &r.CellCount, &r.CellRes, &r.FetchedAt, &r.Level, &r.ParentID, &r.Source); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if out == nil {
+		out = []RegionSummary{}
+	}
+	return out, rows.Err()
+}
+
 func (s *RegionStore) DeleteRegion(ctx context.Context, id string) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM pricing_regions WHERE id=$1::uuid`, id)
 	if err == nil {
@@ -445,6 +484,30 @@ func (s *RegionStore) GetRegionPrice(ctx context.Context, regionID, ambTypeID st
 		_ = json.Unmarshal(tiersJSON, &p.PricingTier)
 	}
 	return &p, nil
+}
+
+// ListRegionPrices returns all direct fare overrides configured for a region.
+func (s *RegionStore) ListRegionPrices(ctx context.Context, regionID string) ([]RegionPrice, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT region_id::text, amb_type_id::text, base_fare, pricing_tier, driver_share, listing_threshold, helper_included, otp_required FROM region_prices WHERE region_id=$1::uuid`,
+		regionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RegionPrice
+	for rows.Next() {
+		var p RegionPrice
+		var tiersJSON []byte
+		if err := rows.Scan(&p.RegionID, &p.AmbTypeID, &p.BaseFare, &tiersJSON, &p.DriverShare, &p.ListingThreshold, &p.HelperIncluded, &p.OTPRequired); err != nil {
+			return nil, err
+		}
+		if len(tiersJSON) > 0 {
+			_ = json.Unmarshal(tiersJSON, &p.PricingTier)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // GetRegionPriceWithParent looks up the price override for a region.

@@ -238,16 +238,16 @@ func (m *Manager) Run() {
 			if m.clients[client.Role][client.ID] == nil {
 				m.clients[client.Role][client.ID] = make(map[*Client]bool)
 			}
-			// Same-session reconnect: allow up to 2 concurrent sockets per session
-			// (e.g. Flutter UI isolate + background location service isolate).
-			// If 2 or more already exist, evict the oldest non-watcher duplicate.
+			// Same-session reconnect: allow up to 4 concurrent sockets per session
+			// (e.g. Flutter UI isolate + background location service isolate + ride watcher).
+			// If 4 or more already exist, evict the oldest non-watcher duplicate.
 			sessionClients := make([]*Client, 0)
 			for oldClient := range m.clients[client.Role][client.ID] {
 				if oldClient.SessionID == client.SessionID {
 					sessionClients = append(sessionClients, oldClient)
 				}
 			}
-			if len(sessionClients) >= 2 {
+			if len(sessionClients) >= 4 {
 				var targetToEvict *Client = sessionClients[0]
 				for _, sc := range sessionClients {
 					isWatcher := false
@@ -278,16 +278,18 @@ func (m *Manager) Run() {
 			// login replaces the previous session. A client that merely
 			// reconnects is NOT kicked — only an authoritative login event is.
 			m.mu.Lock()
-			for oldClient := range m.clients[target.Role][target.ID] {
-				select {
-				case oldClient.Send <- []byte(`{"type":"SESSION_REPLACED"}`):
-				default:
+			if m.clients[target.Role] != nil {
+				for oldClient := range m.clients[target.Role][target.ID] {
+					select {
+					case oldClient.Send <- []byte(`{"type":"SESSION_REPLACED"}`):
+					default:
+					}
+					close(oldClient.Send)
+					oldClient.Conn.Close()
+					metrics.ActiveConnections.Dec()
 				}
-				close(oldClient.Send)
-				oldClient.Conn.Close()
-				metrics.ActiveConnections.Dec()
+				delete(m.clients[target.Role], target.ID)
 			}
-			m.clients[target.Role][target.ID] = make(map[*Client]bool)
 			m.mu.Unlock()
 			logger.Log.Info().Str("role", target.Role).Str("id", target.ID).Msg("Sessions replaced: kicked live connections")
 

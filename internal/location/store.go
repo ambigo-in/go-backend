@@ -20,19 +20,53 @@ type DriverLocation struct {
 	RideID      string                  `json:"ride_id,omitempty"`
 }
 
+// DefaultPresenceTTL is how long a driver remains in MemoryStore without a ping/heartbeat.
+const DefaultPresenceTTL = 40 * time.Second
+
 // MemoryStore implements interfaces.LocationStore using sync.RWMutex
 // for ultra-fast $O(1)$ memory lookups without hitting a database.
 type MemoryStore struct {
-	mu      sync.RWMutex
-	drivers map[string]*DriverLocation
-	cells   map[string]map[string]bool // map[h3_cell]set[driver_id]
+	mu          sync.RWMutex
+	drivers     map[string]*DriverLocation
+	cells       map[string]map[string]bool // map[h3_cell]set[driver_id]
+	presenceTTL time.Duration
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		drivers: make(map[string]*DriverLocation),
-		cells:   make(map[string]map[string]bool),
+		drivers:     make(map[string]*DriverLocation),
+		cells:       make(map[string]map[string]bool),
+		presenceTTL: DefaultPresenceTTL,
 	}
+}
+
+// SetPresenceTTL configures how long a driver stays visible without a ping.
+func (s *MemoryStore) SetPresenceTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.presenceTTL = ttl
+	s.mu.Unlock()
+}
+
+func (s *MemoryStore) getPresenceTTL() time.Duration {
+	if s.presenceTTL > 0 {
+		return s.presenceTTL
+	}
+	return DefaultPresenceTTL
+}
+
+// TouchDriver refreshes LastUpdated for an already-tracked driver without changing coordinates.
+func (s *MemoryStore) TouchDriver(driverID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	driver, exists := s.drivers[driverID]
+	if !exists {
+		return false
+	}
+	driver.LastUpdated = time.Now()
+	return true
 }
 
 func (s *MemoryStore) UpdateLocation(driverID string, lat float64, lng float64) error {
@@ -139,8 +173,9 @@ func (s *MemoryStore) OnlineCounts() (available, busy int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	now := time.Now()
+	ttl := s.getPresenceTTL()
 	for _, d := range s.drivers {
-		if now.Sub(d.LastUpdated) > 15*time.Second {
+		if now.Sub(d.LastUpdated) > ttl {
 			continue
 		}
 		switch d.Status {
@@ -234,7 +269,7 @@ func (s *MemoryStore) FleetDriver(driverID string) (DriverLocation, bool) {
 	defer s.mu.RUnlock()
 
 	driver, exists := s.drivers[driverID]
-	if !exists || time.Since(driver.LastUpdated) > 15*time.Second {
+	if !exists || time.Since(driver.LastUpdated) > s.getPresenceTTL() {
 		return DriverLocation{}, false
 	}
 	return *driver, true
@@ -245,9 +280,10 @@ func (s *MemoryStore) FleetSnapshot() []DriverLocation {
 	defer s.mu.RUnlock()
 
 	now := time.Now()
+	ttl := s.getPresenceTTL()
 	drivers := make([]DriverLocation, 0, len(s.drivers))
 	for _, driver := range s.drivers {
-		if now.Sub(driver.LastUpdated) <= 15*time.Second {
+		if now.Sub(driver.LastUpdated) <= ttl {
 			drivers = append(drivers, *driver)
 		}
 	}

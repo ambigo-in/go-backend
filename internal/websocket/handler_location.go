@@ -65,10 +65,6 @@ func (m *Manager) recoverActiveRide(driverID string) (string, ride.RideStatus) {
 // handleLocationUpdate processes incoming continuous GPS pings from Drivers
 // and stores them directly into the high-performance H3 Location Store.
 func (m *Manager) handleLocationUpdate(client *Client, payload json.RawMessage) {
-	// Only drivers should be sending location updates to the grid.
-	// Unverified drivers are still drivers for GPS purposes: their JWT carries
-	// "unvrf_driver" and dropping their pings silently left active riders with
-	// no LOCATION_UPDATE / ETA at all.
 	if client.Role != "driver" && client.Role != "unvrf_driver" {
 		return
 	}
@@ -79,48 +75,62 @@ func (m *Manager) handleLocationUpdate(client *Client, payload json.RawMessage) 
 		return
 	}
 
+	m.ProcessDriverLocation(client.ID, client.Role, client.SessionID, update.Lat, update.Lng)
+}
+
+// ProcessDriverLocation updates the H3 location store, active ride trail/ETA,
+// stopped-vehicle safety checks, and throttled fleet fan-out. Shared by both
+// legacy /ws and Centrifuge RPC handlers.
+func (m *Manager) ProcessDriverLocation(driverID, role, sessionID string, lat, lng float64) {
+	// Only drivers should be sending location updates to the grid.
+	// Unverified drivers are still drivers for GPS purposes: their JWT carries
+	// "unvrf_driver" and dropping their pings silently left active riders with
+	// no LOCATION_UPDATE / ETA at all.
+	if role != "driver" && role != "unvrf_driver" {
+		return
+	}
+
 	// Instantly update the LocationStore (H3 mapping)
-	err := m.LocStore.UpdateLocation(client.ID, update.Lat, update.Lng)
+	err := m.LocStore.UpdateLocation(driverID, lat, lng)
 	if err != nil {
-		logger.Log.Error().Err(err).Str("driver_id", client.ID).Msg("Failed to update location store")
+		logger.Log.Error().Err(err).Str("driver_id", driverID).Msg("Failed to update location store")
 	}
 
 	// Cache the identity fields used by dispatch and the admin fleet feed.
-	vType, err := m.LocStore.GetDriverVehicleType(client.ID)
+	vType, err := m.LocStore.GetDriverVehicleType(driverID)
 	if err != nil || vType == "" {
-		if ids.IsValid(client.ID) {
-			driver, lookupErr := m.AuthStore.FindDriverByID(context.Background(), client.ID)
+		if ids.IsValid(driverID) {
+			driver, lookupErr := m.AuthStore.FindDriverByID(context.Background(), driverID)
 			if lookupErr == nil && driver != nil {
-				_ = m.LocStore.SetDriverIdentity(client.ID, driver.Name, driver.VehicleType)
+				_ = m.LocStore.SetDriverIdentity(driverID, driver.Name, driver.VehicleType)
 				vType = driver.VehicleType
 			}
 		}
 	}
 
 	m.mu.RLock()
-	rideID := m.activeDriverRide[client.ID]
-	rideStatus := m.activeDriverStatus[client.ID]
+	rideID := m.activeDriverRide[driverID]
+	rideStatus := m.activeDriverStatus[driverID]
 	m.mu.RUnlock()
 
 	// Rehydrate after a restart/redeploy: the in-memory driver->ride map is
 	// empty until clients reconnect, so without this the ping is published
 	// with RideID="" and watchers never receive location or ETA updates.
 	if rideID == "" {
-		rideID, rideStatus = m.recoverActiveRide(client.ID)
+		rideID, rideStatus = m.recoverActiveRide(driverID)
 	}
 
 	if rideID != "" {
-		currentStatus, _ := m.LocStore.GetDriverStatus(client.ID)
+		currentStatus, _ := m.LocStore.GetDriverStatus(driverID)
 		if currentStatus != "BUSY" {
-			_ = m.LocStore.SetDriverStatus(client.ID, "BUSY")
+			_ = m.LocStore.SetDriverStatus(driverID, "BUSY")
 		}
-		_ = m.LocStore.SetDriverRide(client.ID, rideID)
+		_ = m.LocStore.SetDriverRide(driverID, rideID)
 	} else {
-		_ = m.LocStore.SetDriverRide(client.ID, "")
+		_ = m.LocStore.SetDriverRide(driverID, "")
 	}
 
 	if rideID != "" && m.RideStore != nil {
-		lat, lng := update.Lat, update.Lng
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -129,11 +139,9 @@ func (m *Manager) handleLocationUpdate(client *Client, payload json.RawMessage) 
 	}
 
 	if rideID != "" && m.ETAEngine != nil {
-		driverID := client.ID
-		curLat, curLng := update.Lat, update.Lng
 		curStatus := rideStatus
 		go func() {
-			if etaPayload := m.ETAEngine.OnDriverLocation(rideID, driverID, curLat, curLng, curStatus); etaPayload != nil {
+			if etaPayload := m.ETAEngine.OnDriverLocation(rideID, driverID, lat, lng, curStatus); etaPayload != nil {
 				if m.EventBus != nil {
 					m.EventBus.PublishEvent(eventbus.ChannelRideETAUpdate, *etaPayload)
 				}
@@ -144,7 +152,7 @@ func (m *Manager) handleLocationUpdate(client *Client, payload json.RawMessage) 
 	var stoppedSince, stoppedStage string
 	var stoppedSeconds int64
 	if rideStatus == ride.StatusInProgress {
-		if state := m.checkStoppedVehicle(client.ID, rideID, vType, update.Lat, update.Lng, time.Now(), client.SessionID); state != nil {
+		if state := m.checkStoppedVehicle(driverID, rideID, vType, lat, lng, time.Now(), sessionID); state != nil {
 			view := state.View(time.Now())
 			stoppedSince = view.StoppedSince.UTC().Format(time.RFC3339Nano)
 			stoppedSeconds = view.StoppedSeconds
@@ -152,13 +160,13 @@ func (m *Manager) handleLocationUpdate(client *Client, payload json.RawMessage) 
 		}
 	}
 
-	if m.EventBus != nil && m.allowLocPublish(client.ID) {
-		driver, _ := m.LocStore.FleetDriver(client.ID)
+	if m.EventBus != nil && m.allowLocPublish(driverID) {
+		driver, _ := m.LocStore.FleetDriver(driverID)
 		m.EventBus.PublishEvent(eventbus.ChannelDriverLocationUpdate, eventbus.DriverLocationUpdatePayload{
-			DriverID:       client.ID,
+			DriverID:       driverID,
 			DriverName:     driver.DriverName,
-			Lat:            update.Lat,
-			Lng:            update.Lng,
+			Lat:            lat,
+			Lng:            lng,
 			RideID:         rideID,
 			Status:         string(driver.Status),
 			VehicleType:    driver.VehicleType,
@@ -166,7 +174,7 @@ func (m *Manager) handleLocationUpdate(client *Client, payload json.RawMessage) 
 			StoppedSince:   stoppedSince,
 			StoppedSeconds: stoppedSeconds,
 			StoppedStage:   stoppedStage,
-			RequestID:      client.SessionID,
+			RequestID:      sessionID,
 		})
 	}
 }

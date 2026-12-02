@@ -3,10 +3,12 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"ambigo-backend/api/middleware"
 	"ambigo-backend/api/response"
@@ -532,6 +534,12 @@ func (h *AdminHandler) HandleAddDriver(w http.ResponseWriter, r *http.Request) {
 
 	var driver auth.Driver
 	if err := json.NewDecoder(r.Body).Decode(&driver); err != nil {
+		logger.Log.Warn().Err(err).Str("path", r.URL.Path).Str("request_id", reqID).Msg("Driver payload decode error")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			response.Error(w, "Payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		response.Error(w, "Invalid payload", http.StatusBadRequest)
 		return
 	}
@@ -878,6 +886,12 @@ func (h *AdminHandler) HandleAcceptDriver(w http.ResponseWriter, r *http.Request
 
 	var driver auth.Driver
 	if err := json.NewDecoder(r.Body).Decode(&driver); err != nil {
+		logger.Log.Warn().Err(err).Str("path", r.URL.Path).Str("request_id", reqID).Msg("Driver payload decode error")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			response.Error(w, "Payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		response.Error(w, "Invalid payload", http.StatusBadRequest)
 		return
 	}
@@ -1151,7 +1165,8 @@ type adminRide struct {
 	AmbTypeName  string `json:"amb_type_name,omitempty"`
 }
 
-// enrichAdminRides resolves names onto console ride lists. Every lookup is
+// enrichAdminRides resolves names onto console ride lists using batched lookups
+// (at most 4 DB queries total regardless of list size). Every lookup is
 // non-fatal: a failure leaves the field empty instead of failing the list.
 func (h *AdminHandler) enrichAdminRides(ctx context.Context, rides []*ride.Ride) []adminRide {
 	nameByAmbID := map[string]string{}
@@ -1160,25 +1175,58 @@ func (h *AdminHandler) enrichAdminRides(ctx context.Context, rides []*ride.Ride)
 			nameByAmbID[t.ID] = t.Name
 		}
 	}
+
+	userIDs := make([]string, 0, len(rides))
+	driverIDs := make([]string, 0, len(rides))
+	hospitalIDs := make([]string, 0, len(rides))
+	for _, rd := range rides {
+		if rd.UserID != "" {
+			userIDs = append(userIDs, rd.UserID)
+		}
+		if rd.DriverID != nil && *rd.DriverID != "" {
+			driverIDs = append(driverIDs, *rd.DriverID)
+		}
+		if rd.HospitalID != nil && *rd.HospitalID != "" {
+			hospitalIDs = append(hospitalIDs, *rd.HospitalID)
+		}
+	}
+
+	usersByID := map[string]auth.EntityContact{}
+	if h.AuthStore != nil && len(userIDs) > 0 {
+		if res, err := h.AuthStore.FindUserContactsByIDs(ctx, userIDs); err == nil {
+			usersByID = res
+		}
+	}
+	driversByID := map[string]auth.EntityContact{}
+	if h.AuthStore != nil && len(driverIDs) > 0 {
+		if res, err := h.AuthStore.FindDriverContactsByIDs(ctx, driverIDs); err == nil {
+			driversByID = res
+		}
+	}
+	hospitalsByID := map[string]string{}
+	if h.HospitalStore != nil && len(hospitalIDs) > 0 {
+		if res, err := h.HospitalStore.FindNamesByIDs(ctx, hospitalIDs); err == nil {
+			hospitalsByID = res
+		}
+	}
+
 	out := make([]adminRide, 0, len(rides))
 	for _, rd := range rides {
 		er := adminRide{Ride: rd}
 		if rd.UserID != "" {
-			if u, err := h.AuthStore.FindUserByID(ctx, rd.UserID); err == nil && u != nil {
+			if u, ok := usersByID[rd.UserID]; ok {
 				er.UserName = u.Name
 				er.UserMobile = u.Mobile
 			}
 		}
 		if rd.DriverID != nil && *rd.DriverID != "" {
-			if drv, err := h.AuthStore.FindDriverByID(ctx, *rd.DriverID); err == nil && drv != nil {
+			if drv, ok := driversByID[*rd.DriverID]; ok {
 				er.DriverName = drv.Name
 				er.DriverMobile = drv.Mobile
 			}
 		}
 		if rd.HospitalID != nil && *rd.HospitalID != "" {
-			if hosp, err := h.HospitalStore.FindByID(ctx, *rd.HospitalID); err == nil && hosp != nil {
-				er.HospitalName = hosp.Name["en_US"]
-			}
+			er.HospitalName = hospitalsByID[*rd.HospitalID]
 		}
 		if rd.AmbTypeID != nil {
 			er.AmbTypeName = nameByAmbID[*rd.AmbTypeID]
@@ -1195,13 +1243,14 @@ var allRideStatuses = []ride.RideStatus{
 }
 
 type rideStatusFilter struct {
-	Status ride.RideStatus `json:"status"`
-	Limit  int64           `json:"limit"`
-	Skip   int64           `json:"skip"`
+	Status       ride.RideStatus `json:"status"`
+	Limit        int64           `json:"limit"`
+	Skip         int64           `json:"skip"`
+	UpdatedSince string          `json:"updated_since"`
 }
 
 // HandleListRides returns the most recent rides, optionally filtered to a
-// single status (e.g. "CANCELLED"). Empty status returns all rides.
+// single status (e.g. "CANCELLED") and/or updated_since timestamp for delta sync.
 func (h *AdminHandler) HandleListRides(w http.ResponseWriter, r *http.Request) {
 	var req rideStatusFilter
 	_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1211,6 +1260,19 @@ func (h *AdminHandler) HandleListRides(w http.ResponseWriter, r *http.Request) {
 	if req.Skip < 0 {
 		req.Skip = 0
 	}
+	var updatedSince *time.Time
+	if s := strings.TrimSpace(req.UpdatedSince); s != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			parsed, err = time.Parse(time.RFC3339, s)
+		}
+		if err != nil {
+			response.Error(w, "Invalid updated_since timestamp (expect RFC3339)", http.StatusBadRequest)
+			return
+		}
+		updatedSince = &parsed
+	}
+
 	statuses := allRideStatuses
 	if req.Status != "" {
 		valid := false
@@ -1226,19 +1288,21 @@ func (h *AdminHandler) HandleListRides(w http.ResponseWriter, r *http.Request) {
 		}
 		statuses = []ride.RideStatus{req.Status}
 	}
-	rides, err := h.RideStore.ListRidesByStatus(r.Context(), statuses, req.Limit, req.Skip)
+	serverTime := time.Now().UTC().Format(time.RFC3339Nano)
+	rides, err := h.RideStore.ListAdminRidesByStatus(r.Context(), statuses, req.Limit, req.Skip, updatedSince)
 	if err != nil {
 		response.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Server-Time", serverTime)
 	json.NewEncoder(w).Encode(h.enrichAdminRides(r.Context(), rides))
 }
 
 // HandleListCompletedRides returns all completed rides
 func (h *AdminHandler) HandleListCompletedRides(w http.ResponseWriter, r *http.Request) {
-	rides, err := h.RideStore.ListRidesByStatus(r.Context(), []ride.RideStatus{ride.StatusCompleted}, 100, 0)
+	rides, err := h.RideStore.ListAdminRidesByStatus(r.Context(), []ride.RideStatus{ride.StatusCompleted}, 100, 0, nil)
 	if err != nil {
 		response.Error(w, "Internal error", http.StatusInternalServerError)
 		return
@@ -1250,7 +1314,7 @@ func (h *AdminHandler) HandleListCompletedRides(w http.ResponseWriter, r *http.R
 
 // HandleListOngoingRides returns all currently active rides (ASSIGNED, ARRIVED, IN_PROGRESS)
 func (h *AdminHandler) HandleListOngoingRides(w http.ResponseWriter, r *http.Request) {
-	rides, err := h.RideStore.ListRidesByStatus(r.Context(), []ride.RideStatus{ride.StatusAssigned, ride.StatusArrived, ride.StatusInProgress}, 100, 0)
+	rides, err := h.RideStore.ListAdminRidesByStatus(r.Context(), []ride.RideStatus{ride.StatusAssigned, ride.StatusArrived, ride.StatusInProgress}, 100, 0, nil)
 	if err != nil {
 		response.Error(w, "Internal error", http.StatusInternalServerError)
 		return
@@ -1258,6 +1322,18 @@ func (h *AdminHandler) HandleListOngoingRides(w http.ResponseWriter, r *http.Req
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(h.enrichAdminRides(r.Context(), rides))
+}
+
+// HandleCountOngoingRides returns active ride counts without full row transfer or enrichment.
+func (h *AdminHandler) HandleCountOngoingRides(w http.ResponseWriter, r *http.Request) {
+	counts, err := h.RideStore.CountOngoingRides(r.Context())
+	if err != nil {
+		response.Error(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(counts)
 }
 
 // ---------------------------------------------------------------

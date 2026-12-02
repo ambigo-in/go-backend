@@ -4,11 +4,58 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"ambigo-backend/api/response"
 	"ambigo-backend/internal/auth"
+	"ambigo-backend/internal/logger"
 	"github.com/golang-jwt/jwt/v5"
 )
+
+const revokedUserTTL = 24 * time.Hour
+
+var revokedUsers sync.Map // map[userID string]time.Time (deletion timestamp)
+
+// RevokeUserTokens marks all existing JWTs for userID as revoked immediately.
+// Used on permanent account deletion so unexpired access tokens (15m-24h) cannot be replayed.
+func RevokeUserTokens(userID string) {
+	if userID == "" {
+		return
+	}
+	now := time.Now()
+	revokedUsers.Store(userID, now)
+	// Lazy opportunistic cleanup for stale entries
+	revokedUsers.Range(func(k, v any) bool {
+		if ts, ok := v.(time.Time); ok && now.Sub(ts) > revokedUserTTL {
+			revokedUsers.Delete(k)
+		}
+		return true
+	})
+}
+
+// IsUserTokenRevoked checks whether a token issued at issuedAt belongs to a deleted account.
+func IsUserTokenRevoked(userID string, issuedAt time.Time) bool {
+	if userID == "" {
+		return false
+	}
+	v, ok := revokedUsers.Load(userID)
+	if !ok {
+		return false
+	}
+	revokedAt, ok := v.(time.Time)
+	if !ok {
+		return false
+	}
+	if time.Since(revokedAt) > revokedUserTTL {
+		revokedUsers.Delete(userID)
+		return false
+	}
+	if issuedAt.IsZero() {
+		return true
+	}
+	return !issuedAt.After(revokedAt)
+}
 
 // APIKeyAuth creates a middleware that validates the X-API-Key header or api_key query parameter.
 func APIKeyAuth(expectedKey string) func(http.Handler) http.Handler {
@@ -61,6 +108,15 @@ func JWTAuth(secret string, jwtOpts ...jwt.ParserOption) func(http.Handler) http
 				return
 			}
 
+			var issuedAt time.Time
+			if claims.IssuedAt != nil {
+				issuedAt = claims.IssuedAt.Time
+			}
+			if IsUserTokenRevoked(claims.ID, issuedAt) {
+				response.Error(w, "Account has been deleted", http.StatusUnauthorized)
+				return
+			}
+
 			// Add the extracted ID and Role to the request context
 			ctx := context.WithValue(r.Context(), UserIDKey, claims.ID)
 			ctx = context.WithValue(ctx, UserRoleKey, claims.Role)
@@ -105,6 +161,7 @@ func RequireAnyRole(allowedRoles []string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		role, ok := r.Context().Value(UserRoleKey).(string)
 		if !ok {
+			logger.Log.Warn().Str("path", r.URL.Path).Strs("allowed_roles", allowedRoles).Msg("Forbidden: missing JWT role")
 			response.Error(w, "Forbidden: insufficient permissions", http.StatusForbidden)
 			return
 		}
@@ -114,6 +171,7 @@ func RequireAnyRole(allowedRoles []string, next http.Handler) http.Handler {
 				return
 			}
 		}
+		logger.Log.Warn().Str("path", r.URL.Path).Str("jwt_role", role).Strs("allowed_roles", allowedRoles).Msg("Forbidden: JWT role not allowed")
 		response.Error(w, "Forbidden: insufficient permissions", http.StatusForbidden)
 	})
 }
@@ -123,6 +181,7 @@ func RequireRole(requiredRole string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		role, ok := r.Context().Value(UserRoleKey).(string)
 		if !ok || role != requiredRole {
+			logger.Log.Warn().Str("path", r.URL.Path).Str("jwt_role", role).Str("required_role", requiredRole).Msg("Forbidden: JWT role mismatch")
 			response.Error(w, "Forbidden: insufficient permissions", http.StatusForbidden)
 			return
 		}

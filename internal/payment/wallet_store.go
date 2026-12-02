@@ -504,3 +504,23 @@ func (s *WalletStore) UpdateTransactionStatus(ctx context.Context, driverID stri
 	}
 	return nil
 }
+
+// HasPendingWithdrawal reports whether the driver has an unsettled withdrawal request.
+func (s *WalletStore) HasPendingWithdrawal(ctx context.Context, driverID string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM wallet_transactions WHERE driver_id=$1 AND txn_type='withdrawal' AND status='pending')`,
+		driverID,
+	).Scan(&exists)
+	return exists, err
+}
+
+// ScrubDriverAccountNumbers erases raw bank account numbers from historical wallet_transactions
+// when a driver permanently deletes their account while preserving ledger totals.
+func (s *WalletStore) ScrubDriverAccountNumbers(ctx context.Context, driverID string) error {
+	_, err := s.db.Exec(ctx,
+		`UPDATE wallet_transactions SET account_no='' WHERE driver_id=$1 AND account_no <> ''`,
+		driverID,
+	)
+	return err
+}

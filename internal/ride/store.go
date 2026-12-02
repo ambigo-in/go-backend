@@ -65,11 +65,15 @@ func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) erro
 // JSONB columns (pickup, drop, available_types, latest_condition, condition_on_arrival) are scanned as []byte.
 const rideSelect = `SELECT id::text, user_id::text, driver_id::text, amb_type_id::text, hospital_id::text, start_otp, status, pickup, pickup_address, pickup_h3_cell, drop, drop_address, route_distance_km, route_duration_seconds, route_polyline, fare_base, fare_distance, fare_emergency, fare_night, fare_waiting, fare_total, fare_driver_share, fare_referral_discount, fare_currency, emergency_type, emergency_priority, payment_mode, payment_id::text, created_at, assigned_at, arrived_at, started_at, completed_at, cancelled_at, dispatch_candidates_searched, dispatch_offers_sent, dispatch_offers_declined, dispatch_offers_timed_out, dispatch_assignment_latency_ms, cancellation_reason, available_types, latest_condition, condition_on_arrival FROM rides`
 
+// rideAdminSummarySelect omits heavy polyline and unused JSONB blobs for admin
+// list views while keeping the exact scan column order of rideSelect.
+const rideAdminSummarySelect = `SELECT id::text, user_id::text, driver_id::text, amb_type_id::text, hospital_id::text, NULL::text, status, pickup, pickup_address, pickup_h3_cell, drop, drop_address, route_distance_km, route_duration_seconds, NULL::text, fare_base, fare_distance, fare_emergency, fare_night, fare_waiting, fare_total, fare_driver_share, fare_referral_discount, fare_currency, emergency_type, emergency_priority, payment_mode, payment_id::text, created_at, assigned_at, arrived_at, started_at, completed_at, cancelled_at, dispatch_candidates_searched, dispatch_offers_sent, dispatch_offers_declined, dispatch_offers_timed_out, dispatch_assignment_latency_ms, cancellation_reason, NULL::jsonb, latest_condition, NULL::jsonb FROM rides`
+
 // scanRide scans a single row into a Ride. Handles JSONB unmarshaling and NULLs.
 func scanRide(row pgx.Row) (*Ride, error) {
 	var (
 		id                     string
-		userID                 string
+		userIDNS               sql.NullString
 		driverIDNS             sql.NullString
 		ambTypeIDNS            sql.NullString
 		hospitalIDNS           sql.NullString
@@ -115,7 +119,7 @@ func scanRide(row pgx.Row) (*Ride, error) {
 
 	err := row.Scan(
 		&id,
-		&userID,
+		&userIDNS,
 		&driverIDNS,
 		&ambTypeIDNS,
 		&hospitalIDNS,
@@ -164,7 +168,7 @@ func scanRide(row pgx.Row) (*Ride, error) {
 
 	r := &Ride{
 		ID:                id,
-		UserID:            userID,
+		UserID:            userIDNS.String,
 		Status:            RideStatus(status),
 		PickupAddress:     pickupAddress,
 		PickupH3Cell:      pickupH3Cell,
@@ -338,7 +342,7 @@ func scanRides(rows pgx.Rows) ([]*Ride, error) {
 		// so we manually scan here with same variables.
 		var (
 			id                     string
-			userID                 string
+			userIDNS               sql.NullString
 			driverIDNS             sql.NullString
 			ambTypeIDNS            sql.NullString
 			hospitalIDNS           sql.NullString
@@ -383,7 +387,7 @@ func scanRides(rows pgx.Rows) ([]*Ride, error) {
 		)
 		err := rows.Scan(
 			&id,
-			&userID,
+			&userIDNS,
 			&driverIDNS,
 			&ambTypeIDNS,
 			&hospitalIDNS,
@@ -431,7 +435,7 @@ func scanRides(rows pgx.Rows) ([]*Ride, error) {
 		}
 		r := &Ride{
 			ID:                id,
-			UserID:            userID,
+			UserID:            userIDNS.String,
 			Status:            RideStatus(status),
 			PickupAddress:     pickupAddress,
 			PickupH3Cell:      pickupH3Cell,
@@ -1014,6 +1018,54 @@ func (s *Store) ListRidesByStatus(ctx context.Context, statuses []RideStatus, li
 		return nil, err
 	}
 	return rides, nil
+}
+
+// ListAdminRidesByStatus returns a slim paginated or delta-synced list of rides
+// for the admin console without pulling heavy polyline or unused JSONB blobs.
+func (s *Store) ListAdminRidesByStatus(ctx context.Context, statuses []RideStatus, limit, skip int64, updatedSince *time.Time) ([]*Ride, error) {
+	strs := make([]string, len(statuses))
+	for i, st := range statuses {
+		strs[i] = string(st)
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if updatedSince != nil && !updatedSince.IsZero() {
+		rows, err = s.db.Query(ctx, rideAdminSummarySelect+` WHERE status = ANY($1) AND updated_at > $2 ORDER BY updated_at DESC LIMIT $3 OFFSET $4`, strs, *updatedSince, limit, skip)
+	} else {
+		rows, err = s.db.Query(ctx, rideAdminSummarySelect+` WHERE status = ANY($1) ORDER BY created_at DESC LIMIT $2 OFFSET $3`, strs, limit, skip)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRides(rows)
+}
+
+// OngoingRideCounts summarizes active dispatch/trip counts without row transfer.
+type OngoingRideCounts struct {
+	Searching  int64 `json:"searching"`
+	Assigned   int64 `json:"assigned"`
+	Arrived    int64 `json:"arrived"`
+	InProgress int64 `json:"in_progress"`
+	Total      int64 `json:"total"`
+}
+
+// CountOngoingRides counts active rides in a single aggregate SQL query.
+func (s *Store) CountOngoingRides(ctx context.Context) (OngoingRideCounts, error) {
+	var c OngoingRideCounts
+	err := s.db.QueryRow(ctx, `
+		SELECT
+			COUNT(*) FILTER (WHERE status = 'SEARCHING'),
+			COUNT(*) FILTER (WHERE status = 'ASSIGNED'),
+			COUNT(*) FILTER (WHERE status = 'ARRIVED'),
+			COUNT(*) FILTER (WHERE status = 'IN_PROGRESS'),
+			COUNT(*)
+		FROM rides
+		WHERE status IN ('SEARCHING', 'ASSIGNED', 'ARRIVED', 'IN_PROGRESS')`).
+		Scan(&c.Searching, &c.Assigned, &c.Arrived, &c.InProgress, &c.Total)
+	return c, err
 }
 
 // GetCurrentRide returns the currently active ride (if any) for a user or driver.

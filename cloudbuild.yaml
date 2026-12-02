@@ -57,12 +57,12 @@ steps:
       - '--platform=managed'
       - '--allow-unauthenticated'
       # Resources — tune based on traffic
-      - '--memory=512Mi'
-      - '--cpu=1'
+      - '--memory=1Gi'
+      - '--cpu=2'
       - '--min-instances=1'
-      - '--max-instances=10'
+      - '--max-instances=1'
       - '--concurrency=250'
-      - '--timeout=300'
+      - '--timeout=3600'
       # WebSocket support: Cloud Run gen2 execution environment
       - '--execution-environment=gen2'
       # Session affinity for sticky WebSocket connections

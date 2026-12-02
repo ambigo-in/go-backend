@@ -29,7 +29,7 @@ func (l *AuditLogger) SubscribeTo(bus *InMemoryBus) {
 		ChannelRideDestinationChanged, ChannelRideConditionUpdated,
 		ChannelAuthOTPRequested, ChannelAuthUserRegistered, ChannelAuthUserLoggedIn,
 		ChannelAuthDriverCreated, ChannelAuthDriverLoggedIn, ChannelAuthDriverApproved,
-		ChannelAuthSessionReplaced, ChannelAuthLoggedOut,
+		ChannelAuthSessionReplaced, ChannelAuthLoggedOut, ChannelAuthAccountDeleted,
 		ChannelPaymentCompleted, ChannelWalletWithdrawal,
 		ChannelAdminAmbTypeCreated, ChannelAdminAmbTypeDeleted,
 		ChannelAdminHospitalAdded, ChannelAdminHospitalUpdated, ChannelAdminHospitalDeleted,

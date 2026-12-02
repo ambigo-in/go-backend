@@ -90,6 +90,7 @@ type AppConfig struct {
 	DispatchMaxCandidates   int
 	DispatchRadiusKm        float64
 	DispatchOfferTimeoutSec int
+	DriverPresenceTTLSec    int
 }
 
 // LoadConfig reads configuration from environment variables
@@ -175,6 +176,7 @@ func LoadConfig() *AppConfig {
 		DispatchMaxCandidates:   envIntOrDefault("DISPATCH_MAX_CANDIDATES", 10),
 		DispatchRadiusKm:        envFloatOrDefault("DISPATCH_RADIUS_KM", 10.0),
 		DispatchOfferTimeoutSec: envIntOrDefault("DISPATCH_OFFER_TIMEOUT_SEC", 120),
+		DriverPresenceTTLSec:    envIntOrDefault("DRIVER_PRESENCE_TTL_SEC", 40),
 	}
 
 	if cfg.JWTSecret == "" {

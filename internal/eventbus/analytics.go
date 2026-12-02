@@ -37,6 +37,7 @@ func (a *AnalyticsTracker) SubscribeTo(bus *InMemoryBus) {
 		ChannelAuthDriverApproved:     a.handleDriverApproved,
 		ChannelAuthSessionReplaced:    a.handleSessionReplaced,
 		ChannelAuthLoggedOut:          a.handleLoggedOut,
+		ChannelAuthAccountDeleted:     a.handleAccountDeleted,
 		ChannelPaymentCompleted:       a.handlePaymentCompleted,
 		ChannelWalletWithdrawal:       a.handleWalletWithdrawal,
 		ChannelAdminAmbTypeCreated:    a.handleAmbTypeCreated,
@@ -244,6 +245,16 @@ func (a *AnalyticsTracker) handleLoggedOut(payload []byte) {
 		return
 	}
 	l := analyticsBase(ChannelAuthLoggedOut).Str("user_id", p.UserID).Str("role", p.Role).Str("request_id", p.RequestID).Logger()
+	l.Info().Msg("analytics event")
+}
+
+func (a *AnalyticsTracker) handleAccountDeleted(payload []byte) {
+	var p AuthAccountDeletedPayload
+	if err := json.Unmarshal(payload, &p); err != nil {
+		logger.Log.Error().Err(err).Str("channel", ChannelAuthAccountDeleted).Msg("Unmarshal error")
+		return
+	}
+	l := analyticsBase(ChannelAuthAccountDeleted).Str("user_id", p.UserID).Str("role", p.Role).Str("request_id", p.RequestID).Logger()
 	l.Info().Msg("analytics event")
 }
 

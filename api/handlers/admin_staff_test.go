@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"ambigo-backend/api/middleware"
+	"ambigo-backend/internal/adminstats"
+	"ambigo-backend/internal/eventbus"
 	"ambigo-backend/internal/ids"
 )
 
@@ -204,5 +208,88 @@ func TestHandleAdminMe_Unauthorized(t *testing.T) {
 
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401 Unauthorized without admin ID context, got %d", rr.Code)
+	}
+}
+
+func TestHandleListRides_InvalidUpdatedSince(t *testing.T) {
+	h := &AdminHandler{}
+
+	body := []byte(`{"updated_since":"not-a-timestamp"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/admin/rides/list", bytes.NewReader(body))
+	rr := httptest.NewRecorder()
+	h.HandleListRides(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for malformed updated_since, got %d", rr.Code)
+	}
+}
+
+func TestHandleGetRegionPricesAll_Validation(t *testing.T) {
+	h := &RegionHandler{}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/admin/regions/prices/all", nil)
+	rr := httptest.NewRecorder()
+	h.HandleGetRegionPricesAll(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 when region_id is missing, got %d", rr.Code)
+	}
+}
+
+type fakeStatsReader struct {
+	snapCalls      atomic.Int32
+	analyticsCalls atomic.Int32
+}
+
+func (f *fakeStatsReader) Snapshot(_ context.Context, _ time.Time) (*adminstats.Snapshot, error) {
+	f.snapCalls.Add(1)
+	return &adminstats.Snapshot{}, nil
+}
+
+func (f *fakeStatsReader) Analytics(_ context.Context, days int, _ time.Time) (*adminstats.Analytics, error) {
+	f.analyticsCalls.Add(1)
+	return &adminstats.Analytics{Days: days}, nil
+}
+
+func TestAdminStatsHandler_CacheAndEventBusInvalidation(t *testing.T) {
+	fake := &fakeStatsReader{}
+	bus := eventbus.NewInMemoryBus()
+	h := &AdminStatsHandler{Store: fake}
+	h.SubscribeTo(bus)
+
+	// Two immediate requests should hit the store only once (served from Go RAM cache on 2nd).
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v2/admin/dashboard/stats", bytes.NewReader([]byte(`{"range":"14d"}`)))
+		rr := httptest.NewRecorder()
+		h.HandleDashboardStats(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d failed with status %d", i, rr.Code)
+		}
+	}
+	if fake.snapCalls.Load() != 1 || fake.analyticsCalls.Load() != 1 {
+		t.Fatalf("expected cached stats (1,1), got snap=%d analytics=%d", fake.snapCalls.Load(), fake.analyticsCalls.Load())
+	}
+
+	// Emitting ride:completed invalidates both caches.
+	_ = bus.PublishEvent(eventbus.ChannelRideCompleted, eventbus.RideCompletedPayload{RideID: "r-1"})
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		h.cacheMu.RLock()
+		cleared := h.cachedSnapshot == nil && h.analyticsCache == nil
+		h.cacheMu.RUnlock()
+		if cleared {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/admin/dashboard/stats", bytes.NewReader([]byte(`{"range":"14d"}`)))
+	rr := httptest.NewRecorder()
+	h.HandleDashboardStats(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("post-invalidation request failed: %d", rr.Code)
+	}
+	if fake.snapCalls.Load() != 2 || fake.analyticsCalls.Load() != 2 {
+		t.Fatalf("expected cache invalidation after ride:completed (2,2), got snap=%d analytics=%d", fake.snapCalls.Load(), fake.analyticsCalls.Load())
 	}
 }

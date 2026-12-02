@@ -17,6 +17,7 @@ import (
 type AdminSafetyHandler struct {
 	Store     *safety.AlertStore
 	WSManager *websocket.Manager
+	Realtime  RealtimePublisher
 }
 
 func (h *AdminSafetyHandler) HandleList(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +76,9 @@ func (h *AdminSafetyHandler) writeTransition(w http.ResponseWriter, alert *safet
 		return
 	}
 	h.WSManager.BroadcastToRole("admin", websocket.EventSafetyAlertUpdated, alert)
+	if h.Realtime != nil {
+		h.Realtime.PublishToAdmin("safety", websocket.EventSafetyAlertUpdated, alert)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(alert)
 }

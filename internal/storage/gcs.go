@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"cloud.google.com/go/storage"
+	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 )
 
@@ -136,4 +137,34 @@ func (s *StorageService) StreamObject(ctx context.Context, objectPath string) (i
 	}
 
 	return reader, contentType, nil
+}
+
+// DeletePrefix permanently removes all GCS objects matching the given prefix
+// (e.g. "drivers/<driverID>/"). Ignores storage.ErrObjectNotExist races.
+func (s *StorageService) DeletePrefix(ctx context.Context, prefix string) error {
+	prefix = strings.TrimPrefix(prefix, "/")
+	if prefix == "" {
+		return fmt.Errorf("refusing to delete empty GCS prefix")
+	}
+	bucket := s.client.Bucket(s.bucketName)
+	it := bucket.Objects(ctx, &storage.Query{Prefix: prefix})
+	var firstErr error
+	for {
+		attrs, err := it.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		if delErr := bucket.Object(attrs.Name).Delete(ctx); delErr != nil && delErr != storage.ErrObjectNotExist {
+			if firstErr == nil {
+				firstErr = delErr
+			}
+		}
+	}
+	return firstErr
 }

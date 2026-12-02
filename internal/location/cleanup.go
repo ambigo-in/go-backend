@@ -25,7 +25,7 @@ func (s *MemoryStore) cleanupStaleDrivers() {
 	defer s.mu.Unlock()
 
 	now := time.Now()
-	timeout := 15 * time.Second
+	timeout := s.getPresenceTTL()
 	removedCount := 0
 
 	for driverID, driver := range s.drivers {

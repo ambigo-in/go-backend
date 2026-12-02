@@ -69,6 +69,20 @@ func (h *RideHandler) surcharges(ctx context.Context) (emgMult, nightMult float6
 	return h.SettingsStore.Get(ctx).Multipliers()
 }
 
+// isBookingEmergency reports whether the ride was booked as an SOS/emergency.
+// In-flight stopped-vehicle safety escalations set EmergencyPriority=10 with
+// EmergencyType="stopped_vehicle" for ops alerting only and must never add an
+// emergency surcharge to the passenger's fare.
+func isBookingEmergency(r *ride.Ride) bool {
+	if r == nil || r.EmergencyPriority <= 0 {
+		return false
+	}
+	if r.EmergencyType != nil && *r.EmergencyType == "stopped_vehicle" {
+		return false
+	}
+	return true
+}
+
 // effectivePrice resolves V2 H3 region override for a pickup, falling back to global.
 func (h *RideHandler) effectivePrice(ctx context.Context, lat, lng float64, ambType *admin.AmbulanceType) (base float64, tiers []pricing.PricingTier, share float64, regionID *string) {
 	base, share = ambType.BaseFare, ambType.DriverShare
@@ -598,7 +612,7 @@ func (h *RideHandler) HandleComplete(w http.ResponseWriter, r *http.Request) {
 
 			base := h.PricingEngine.CalculateBaseAndDistanceFare(distanceKm, ambType.BaseFare, pricingTiers)
 			emgMult, nightMult := h.surcharges(r.Context())
-			emergency := h.PricingEngine.CalculateEmergencySurcharge(base, rideData.EmergencyPriority > 0, emgMult)
+			emergency := h.PricingEngine.CalculateEmergencySurcharge(base, isBookingEmergency(rideData), emgMult)
 			night := h.PricingEngine.CalculateNightSurcharge(base, time.Now(), nightMult)
 			finalAmount = base + emergency + night
 			finalAmount = payment.RoundRupees(finalAmount)
@@ -697,7 +711,7 @@ func (h *RideHandler) HandleComplete(w http.ResponseWriter, r *http.Request) {
 					}
 					base := h.PricingEngine.CalculateBaseAndDistanceFare(billKm, effBase, tiers)
 					emgMult, nightMult := h.surcharges(r.Context())
-					emg := h.PricingEngine.CalculateEmergencySurcharge(base, rideData.EmergencyPriority > 0, emgMult)
+					emg := h.PricingEngine.CalculateEmergencySurcharge(base, isBookingEmergency(rideData), emgMult)
 					ngt := h.PricingEngine.CalculateNightSurcharge(base, time.Now(), nightMult)
 					total := payment.RoundRupees(base + emg + ngt)
 					share := payment.RoundRupees(total * effShare / 100.0)
@@ -1050,6 +1064,9 @@ func (h *RideHandler) HandleCancel(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		response.Error(w, "Failed to cancel ride: "+err.Error(), http.StatusBadRequest)
 		return
+	}
+	if h.Dispatcher.OfferStore != nil {
+		_ = h.Dispatcher.OfferStore.CloseRideOffers(r.Context(), rideID, "WITHDRAWN")
 	}
 	h.EventBus.PublishEvent(eventbus.ChannelRideCancelled, eventbus.RideCancelledPayload{
 		RideID: rideID,
