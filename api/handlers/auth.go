@@ -493,8 +493,23 @@ func (h *AuthHandler) HandleDriverVerifyOTP(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+const refreshRaceMaxAttempts = 5
+
+type refreshTokenStore interface {
+	LookupRefreshTokenByHash(ctx context.Context, tokenStr string) (*auth.RefreshToken, error)
+	RotateById(ctx context.Context, oldToken *auth.RefreshToken, deviceID, deviceName string) (*auth.RefreshToken, string, error)
+	FindLiveInChain(ctx context.Context, startingFrom *auth.RefreshToken) (*auth.RefreshToken, error)
+	SetSessionFCMToken(ctx context.Context, userID, sessionID, fcmToken string) error
+	UpdateUserFCM(ctx context.Context, userID, fcmToken string) error
+	UpdateDriverFCM(ctx context.Context, driverID, fcmToken string) error
+}
+
 // V8: Token refresh endpoint with chain lineage (handles cold-boot retry storms)
 func (h *AuthHandler) HandleRefreshToken(w http.ResponseWriter, r *http.Request) {
+	h.handleRefreshWithStore(w, r, h.AuthStore)
+}
+
+func (h *AuthHandler) handleRefreshWithStore(w http.ResponseWriter, r *http.Request, store refreshTokenStore) {
 	reqID := requestid.FromContext(r.Context())
 	var payload struct {
 		RefreshToken string `json:"refresh_token"`
@@ -507,87 +522,66 @@ func (h *AuthHandler) HandleRefreshToken(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Look up token by hash (returns doc even if revoked/expired)
-	tokenDoc, err := h.AuthStore.LookupRefreshTokenByHash(r.Context(), payload.RefreshToken)
-	if err != nil {
-		response.Error(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if tokenDoc == nil {
-		response.Error(w, "Invalid or expired refresh token", http.StatusUnauthorized)
-		return
-	}
-
-	// Attempt 1: If token is live, rotate it (fast path)
-	if !tokenDoc.Revoked && time.Now().Before(tokenDoc.ExpiresAt) {
-		newRT, newTokenStr, err := h.AuthStore.RotateById(r.Context(), tokenDoc, payload.DeviceID, payload.DeviceName)
-		if err == nil {
-			_ = h.AuthStore.SetSessionFCMToken(r.Context(), newRT.UserID, newRT.SessionID, payload.FCMToken)
-			if payload.FCMToken != "" {
-				if newRT.Role == "user" {
-					_ = h.AuthStore.UpdateUserFCM(r.Context(), newRT.UserID, payload.FCMToken)
-				} else if newRT.Role == "driver" {
-					_ = h.AuthStore.UpdateDriverFCM(r.Context(), newRT.UserID, payload.FCMToken)
-				}
-			}
-			newAccessToken, err := h.generateAccessTokenForRole(r.Context(), newRT)
-			if err != nil {
-				response.Error(w, "Failed to generate token", http.StatusInternalServerError)
-				return
-			}
-			response.Success(w, http.StatusOK, map[string]string{
-				"access_token":  newAccessToken,
-				"refresh_token": newTokenStr,
-				"session_id":    newRT.SessionID,
-			})
-			return
-		}
-		if err != auth.ErrTokenAlreadyRevoked {
-			// Transient DB error — don't mask as auth failure
-			logger.Log.Error().Err(err).Str("request_id", reqID).Msg("Refresh token rotation failed")
+	var lastDoc *auth.RefreshToken
+	for attempt := 0; attempt < refreshRaceMaxAttempts; attempt++ {
+		// Re-read on every iteration so concurrent race losers see updated
+		// RevokedReason and SupersededBy instead of a stale pre-race snapshot.
+		tokenDoc, err := store.LookupRefreshTokenByHash(r.Context(), payload.RefreshToken)
+		if err != nil {
 			response.Error(w, "Internal error", http.StatusInternalServerError)
 			return
 		}
-		// Race: token was revoked between our check and the update — fall through to chain follower
-	}
+		if tokenDoc == nil {
+			response.Error(w, "Invalid or expired refresh token", http.StatusUnauthorized)
+			return
+		}
+		lastDoc = tokenDoc
 
-	// Attempt 2: Token is revoked — follow the superseded_by chain (only when gated)
-	if h.AllowStaleRefreshChain && tokenDoc.SupersededBy != nil && !ids.IsZero(*tokenDoc.SupersededBy) {
-		liveToken, err := h.AuthStore.FindLiveInChain(r.Context(), tokenDoc)
-		if err != nil {
-			if err == auth.ErrBrokenChain || err == auth.ErrCycleDetected {
-				logger.Log.Error().Err(err).Str("token_id", tokenDoc.ID).Str("request_id", reqID).Msg("Token chain corrupted")
-				response.Error(w, "Internal error", http.StatusInternalServerError)
-				return
-			}
-			if err != auth.ErrNoLiveToken {
-				logger.Log.Error().Err(err).Str("token_id", tokenDoc.ID).Str("request_id", reqID).Msg("FindLiveInChain failed")
-				response.Error(w, "Internal error", http.StatusInternalServerError)
-				return
-			}
-			// ErrNoLiveToken — legitimate end of chain, fall through to 401
-		} else {
-			// Found live token deeper in the chain — rotate it to issue a new string
-			newRT, newTokenStr, err := h.AuthStore.RotateById(r.Context(), liveToken, payload.DeviceID, payload.DeviceName)
+		// Attempt 1: If token is live, rotate it (fast path)
+		if !tokenDoc.Revoked && time.Now().Before(tokenDoc.ExpiresAt) {
+			newRT, newTokenStr, err := store.RotateById(r.Context(), tokenDoc, payload.DeviceID, payload.DeviceName)
 			if err == nil {
-				_ = h.AuthStore.SetSessionFCMToken(r.Context(), newRT.UserID, newRT.SessionID, payload.FCMToken)
-			if payload.FCMToken != "" {
-				if newRT.Role == "user" {
-					_ = h.AuthStore.UpdateUserFCM(r.Context(), newRT.UserID, payload.FCMToken)
-				} else if newRT.Role == "driver" {
-					_ = h.AuthStore.UpdateDriverFCM(r.Context(), newRT.UserID, payload.FCMToken)
-				}
+				h.respondRefreshSuccess(w, r, store, newRT, newTokenStr, payload.FCMToken)
+				return
 			}
-				newAccessToken, err := h.generateAccessTokenForRole(r.Context(), newRT)
-				if err != nil {
-					response.Error(w, "Failed to generate token", http.StatusInternalServerError)
+			if err != auth.ErrTokenAlreadyRevoked {
+				// Transient DB error — don't mask as auth failure
+				logger.Log.Error().Err(err).Str("request_id", reqID).Msg("Refresh token rotation failed")
+				response.Error(w, "Internal error", http.StatusInternalServerError)
+				return
+			}
+			if h.AllowStaleRefreshChain {
+				continue
+			}
+			// Refresh lastDoc once so a concurrent session_replaced still reports the right reason.
+			if refreshed, lerr := store.LookupRefreshTokenByHash(r.Context(), payload.RefreshToken); lerr == nil && refreshed != nil {
+				lastDoc = refreshed
+			}
+			break
+		}
+
+		// Attempt 2: Token is revoked — follow the superseded_by chain (only when gated)
+		if h.AllowStaleRefreshChain && tokenDoc.SupersededBy != nil && !ids.IsZero(*tokenDoc.SupersededBy) {
+			liveToken, err := store.FindLiveInChain(r.Context(), tokenDoc)
+			if err != nil {
+				if err == auth.ErrBrokenChain || err == auth.ErrCycleDetected {
+					logger.Log.Error().Err(err).Str("token_id", tokenDoc.ID).Str("request_id", reqID).Msg("Token chain corrupted")
+					response.Error(w, "Internal error", http.StatusInternalServerError)
 					return
 				}
-				response.Success(w, http.StatusOK, map[string]string{
-					"access_token":  newAccessToken,
-					"refresh_token": newTokenStr,
-					"session_id":    newRT.SessionID,
-				})
+				if err != auth.ErrNoLiveToken {
+					logger.Log.Error().Err(err).Str("token_id", tokenDoc.ID).Str("request_id", reqID).Msg("FindLiveInChain failed")
+					response.Error(w, "Internal error", http.StatusInternalServerError)
+					return
+				}
+				// ErrNoLiveToken — legitimate end of chain, fall through to 401
+				break
+			}
+
+			// Found live token deeper in the chain — rotate it to issue a new string
+			newRT, newTokenStr, err := store.RotateById(r.Context(), liveToken, payload.DeviceID, payload.DeviceName)
+			if err == nil {
+				h.respondRefreshSuccess(w, r, store, newRT, newTokenStr, payload.FCMToken)
 				return
 			}
 			if err != auth.ErrTokenAlreadyRevoked {
@@ -595,17 +589,41 @@ func (h *AuthHandler) HandleRefreshToken(w http.ResponseWriter, r *http.Request)
 				response.Error(w, "Internal error", http.StatusInternalServerError)
 				return
 			}
-			// Race: live token was already rotated — fall through to 401
+			// Race rotating the live chain head — retry with fresh DB state instead of 401.
+			continue
 		}
+
+		break
 	}
 
 	// 401 with a machine-readable reason so clients can tell "logged in
 	// elsewhere" apart from a generic expired session.
-	if tokenDoc != nil && tokenDoc.Revoked && tokenDoc.RevokedReason == "session_replaced" {
+	if lastDoc != nil && lastDoc.Revoked && lastDoc.RevokedReason == "session_replaced" {
 		response.ErrorWithReason(w, "You have been logged in on another device", "session_replaced", http.StatusUnauthorized)
 		return
 	}
 	response.Error(w, "Invalid or expired refresh token", http.StatusUnauthorized)
+}
+
+func (h *AuthHandler) respondRefreshSuccess(w http.ResponseWriter, r *http.Request, store refreshTokenStore, newRT *auth.RefreshToken, newTokenStr, fcmToken string) {
+	_ = store.SetSessionFCMToken(r.Context(), newRT.UserID, newRT.SessionID, fcmToken)
+	if fcmToken != "" {
+		if newRT.Role == "user" {
+			_ = store.UpdateUserFCM(r.Context(), newRT.UserID, fcmToken)
+		} else if newRT.Role == "driver" {
+			_ = store.UpdateDriverFCM(r.Context(), newRT.UserID, fcmToken)
+		}
+	}
+	newAccessToken, err := h.generateAccessTokenForRole(r.Context(), newRT)
+	if err != nil {
+		response.Error(w, "Failed to generate token", http.StatusInternalServerError)
+		return
+	}
+	response.Success(w, http.StatusOK, map[string]string{
+		"access_token":  newAccessToken,
+		"refresh_token": newTokenStr,
+		"session_id":    newRT.SessionID,
+	})
 }
 
 // V4: Logout endpoint

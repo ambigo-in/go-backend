@@ -486,7 +486,7 @@ func (s *Store) FindLiveInChain(ctx context.Context, startingFrom *RefreshToken)
 	if !ids.IsValid(startingFrom.ID) {
 		return nil, fmt.Errorf("invalid id: %s", startingFrom.ID)
 	}
-	// Bounded single-query chain walk: depth capped to 10, cycle-safe via visited array.
+	// Bounded single-query chain walk: depth capped to 100, cycle-safe via visited array.
 	const q = `
 	WITH RECURSIVE chain AS (
 		SELECT rt.*, 1 AS depth, ARRAY[rt.id] AS visited
@@ -496,7 +496,7 @@ func (s *Store) FindLiveInChain(ctx context.Context, startingFrom *RefreshToken)
 		SELECT rt.*, c.depth + 1, c.visited || rt.id
 		FROM refresh_tokens rt
 		JOIN chain c ON rt.id = c.superseded_by
-		WHERE c.depth < 10
+		WHERE c.depth < 100
 		  AND c.superseded_by IS NOT NULL
 		  AND NOT rt.id = ANY(c.visited)
 	)
@@ -523,7 +523,7 @@ func (s *Store) FindLiveInChain(ctx context.Context, startingFrom *RefreshToken)
 		UNION ALL
 		SELECT rt.id, rt.superseded_by, c.depth+1, c.visited || rt.id
 		FROM refresh_tokens rt JOIN chain c ON rt.id = c.superseded_by
-		WHERE c.depth < 10 AND c.superseded_by IS NOT NULL AND NOT rt.id = ANY(c.visited)
+		WHERE c.depth < 100 AND c.superseded_by IS NOT NULL AND NOT rt.id = ANY(c.visited)
 	)
 	SELECT
 		EXISTS(SELECT 1 FROM chain c WHERE c.superseded_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM refresh_tokens rt WHERE rt.id = c.superseded_by)) AS has_gap,
