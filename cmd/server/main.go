@@ -348,6 +348,7 @@ func main() {
 		realtimeHub.SeedCurrentSessions(sessionSeed)
 	}
 	realtime.NewCentrifugeNotifier(realtimeHub, locationStore).SubscribeTo(eventBus)
+	rideHandler.Realtime = realtimeHub
 	hospitalDashboardHandler.Realtime = realtimeHub
 	adminSafetyHandler.Realtime = realtimeHub
 	driverRealtimeHandler := &handlers.DriverRealtimeHandler{

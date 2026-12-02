@@ -23,6 +23,7 @@ import (
 	"ambigo-backend/internal/referral"
 	"ambigo-backend/internal/requestid"
 	"ambigo-backend/internal/ride"
+	"ambigo-backend/internal/websocket"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -30,6 +31,7 @@ import (
 type RideHandler struct {
 	Dispatcher      *dispatch.Dispatcher
 	EventBus        *eventbus.InMemoryBus
+	Realtime        RealtimePublisher
 	PaymentStore    *payment.Store
 	RazorpayService *payment.RazorpayService
 	AuthStore       *auth.Store
@@ -1332,8 +1334,35 @@ func (h *RideHandler) HandleGetDriverDetails(w http.ResponseWriter, r *http.Requ
 		driver.Location = nil
 	}
 
+	h.publishOngoingDriverLocation(rideData, driver, callerID)
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(driver)
+}
+
+// publishOngoingDriverLocation pushes the resolved driver coordinates onto
+// ride:<rideID> as a LOCATION_UPDATE when the passenger fetches driver details
+// during an IN_PROGRESS ride. This lets live user-app builds draw the ongoing
+// polyline immediately after Start Ride even if the ambulance hasn't moved
+// past the GPS distance filter yet.
+func (h *RideHandler) publishOngoingDriverLocation(rideData *ride.Ride, driver *auth.Driver, callerID string) {
+	if h.Realtime == nil || rideData == nil || driver == nil {
+		return
+	}
+	if rideData.Status != ride.StatusInProgress || callerID != rideData.UserID {
+		return
+	}
+	if driver.Location == nil || len(driver.Location.Coordinates) < 2 {
+		return
+	}
+	lng, lat := driver.Location.Coordinates[0], driver.Location.Coordinates[1]
+	if lat == 0 && lng == 0 {
+		return
+	}
+	h.Realtime.PublishToRide(rideData.ID, websocket.EventLocationUpdate, map[string]float64{
+		"lat": lat,
+		"lng": lng,
+	})
 }
 
 // liveDriverLocation returns the driver's current GPS fix from the realtime
