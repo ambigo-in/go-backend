@@ -91,6 +91,7 @@ type AppConfig struct {
 	DispatchRadiusKm        float64
 	DispatchOfferTimeoutSec int
 	DriverPresenceTTLSec    int
+	DispatchHospitalFirst   bool
 }
 
 // LoadConfig reads configuration from environment variables
@@ -177,6 +178,7 @@ func LoadConfig() *AppConfig {
 		DispatchRadiusKm:        envFloatOrDefault("DISPATCH_RADIUS_KM", 10.0),
 		DispatchOfferTimeoutSec: envIntOrDefault("DISPATCH_OFFER_TIMEOUT_SEC", 120),
 		DriverPresenceTTLSec:    envIntOrDefault("DRIVER_PRESENCE_TTL_SEC", 40),
+		DispatchHospitalFirst:   os.Getenv("DISPATCH_HOSPITAL_FIRST") == "true",
 	}
 
 	if cfg.JWTSecret == "" {

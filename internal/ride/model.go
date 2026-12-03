@@ -108,12 +108,29 @@ type Ride struct {
 	// OtpRequired is the resolved type+region OTP flag, computed per request.
 	// Transient: never stored, never scanned (db:"-" skips pgx struct mapping;
 	// all SQL uses explicit column lists).
-	OtpRequired *bool `db:"-" json:"otp_required,omitempty"`
-	Time              TimeLog          `db:"created_at" json:"time"`
+	OtpRequired *bool                `db:"-" json:"otp_required,omitempty"`
+	TypeQuotes  map[string]TypeQuote `db:"-" json:"-"`
+	Time        TimeLog              `db:"created_at" json:"time"`
 	DispatchMetadata  DispatchMetadata `db:"dispatch_candidates_searched" json:"dispatch_metadata"`
 	CancellationReason string          `db:"cancellation_reason" json:"cancellation_reason,omitempty"`
 	AvailableTypes     []string         `db:"available_types" json:"available_types,omitempty"`
 	ConditionUpdates   []ConditionUpdate `db:"condition_updates" json:"condition_updates,omitempty"`
 	LatestCondition    *ConditionUpdate `db:"latest_condition" json:"latest_condition,omitempty"`
 	ConditionOnArrival *ConditionUpdate `db:"condition_on_arrival" json:"condition_on_arrival,omitempty"`
+}
+
+// TypeQuote holds the request-time region and fare precomputed for one eligible
+// ambulance type on a typeless Book Any / SOS booking.
+type TypeQuote struct {
+	AmbTypeID string  `json:"amb_type_id"`
+	RegionID  *string `json:"region_id,omitempty"`
+	Fare      *Fare   `json:"fare"`
+}
+
+// OfferAssignment carries the winning driver's offered vehicle type, pricing
+// region, and locked fare breakdown to stamp atomically upon acceptance.
+type OfferAssignment struct {
+	AmbTypeID string  `json:"amb_type_id,omitempty"`
+	RegionID  *string `json:"region_id,omitempty"`
+	Fare      *Fare   `json:"fare_detail,omitempty"`
 }

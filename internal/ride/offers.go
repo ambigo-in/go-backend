@@ -3,7 +3,10 @@ package ride
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // ActiveOffer represents a persisted pending ride offer for a driver.
@@ -125,6 +128,34 @@ func (s *Store) ListActiveOffersForDriver(ctx context.Context, driverID string) 
 		return nil, err
 	}
 	return out, nil
+}
+
+// GetOfferAssignment extracts the vehicle type, pricing region, and locked fare
+// breakdown stored in a driver's ride offer payload.
+func (s *Store) GetOfferAssignment(ctx context.Context, rideID, driverID string) (*OfferAssignment, error) {
+	if s.db == nil || rideID == "" || driverID == "" {
+		return nil, nil
+	}
+	var raw []byte
+	err := s.db.QueryRow(ctx, `
+		SELECT payload
+		FROM ride_offers
+		WHERE ride_id = $1::uuid AND driver_id = $2::uuid
+	`, rideID, driverID).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var a OfferAssignment
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return nil, err
+	}
+	if a.AmbTypeID == "" && a.RegionID == nil && a.Fare == nil {
+		return nil, nil
+	}
+	return &a, nil
 }
 
 // CleanupExpiredOffers removes old offer rows (>1 hour past expiry).

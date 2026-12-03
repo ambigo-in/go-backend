@@ -27,9 +27,50 @@ func haversineKm(lat1, lng1, lat2, lng2 float64) float64 {
 
 type Candidate struct {
 	DriverID        string
+	AmbTypeID       string
 	ETASeconds      int
 	DistanceKm      float64
 	EncodedPolyline string
+}
+
+// IsExcludedBookAnyTypeName reports whether an ambulance type display name is
+// excluded from typeless ("Book Any" / SOS) dispatch.
+func IsExcludedBookAnyTypeName(name string) bool {
+	return name == "Auto Riksha" || name == "Car Cab"
+}
+
+func (m *Matcher) isExcludedVehicleType(vType string) bool {
+	if vType == "" || m.AmbTypeNames == nil {
+		return false
+	}
+	name, ok := m.AmbTypeNames[vType]
+	return ok && IsExcludedBookAnyTypeName(name)
+}
+
+// matchDriverVehicleType resolves a driver's vehicle type against requestedAmbTypeID.
+// When requestedAmbTypeID is empty (Book Any / SOS), excluded vehicle types are skipped
+// and unknown/empty types are rejected whenever AmbTypeNames is configured.
+func (m *Matcher) matchDriverVehicleType(driverID, requestedAmbTypeID string) (string, bool) {
+	vType, err := m.LocStore.GetDriverVehicleType(driverID)
+	if requestedAmbTypeID != "" {
+		if err != nil || vType != requestedAmbTypeID {
+			return "", false
+		}
+		return vType, true
+	}
+	if err != nil {
+		if len(m.AmbTypeNames) == 0 {
+			return "", true
+		}
+		return "", false
+	}
+	if m.isExcludedVehicleType(vType) {
+		return "", false
+	}
+	if vType == "" && len(m.AmbTypeNames) > 0 {
+		return "", false
+	}
+	return vType, true
 }
 
 type Matcher struct {
@@ -93,6 +134,9 @@ var expansionPlan = []expansionStep{
 // near the given location (using the widest ring ~40km). Returns the display names
 // of ambulance types that have available drivers, excluding the requested type.
 func (m *Matcher) FindAvailableOtherTypes(pickupLat, pickupLng float64, excludeAmbTypeID string) []string {
+	if excludeAmbTypeID == "" {
+		return nil
+	}
 	lastStep := expansionPlan[len(expansionPlan)-1]
 	originCell := location.GetH3CellAtResolution(pickupLat, pickupLng, lastStep.resolution)
 	if originCell == "" {
@@ -137,7 +181,7 @@ func (m *Matcher) FindAvailableOtherTypes(pickupLat, pickupLng float64, excludeA
 			logger.Log.Debug().Str("driver_id", driverID).Msg("FindAvailableOtherTypes: driver has empty vehicle type")
 			continue
 		}
-		if vType == excludeAmbTypeID {
+		if vType == excludeAmbTypeID || m.isExcludedVehicleType(vType) {
 			logger.Log.Debug().Str("driver_id", driverID).Str("vtype", vType).Msg("FindAvailableOtherTypes: driver has excluded type")
 			continue
 		}
@@ -162,10 +206,11 @@ func (m *Matcher) FindAvailableOtherTypes(pickupLat, pickupLng float64, excludeA
 // If ambTypeID is non-empty, only drivers with matching vehicle_type are considered.
 func (m *Matcher) FindBestDrivers(ctx context.Context, pickupLat, pickupLng float64, maxCandidates int, ambTypeID string) ([]Candidate, error) {
 	type driverInfo struct {
-		id     string
-		lat    float64
-		lng    float64
-		distKm float64
+		id        string
+		ambTypeID string
+		lat       float64
+		lng       float64
+		distKm    float64
 	}
 
 	targetRadius := m.RadiusKm
@@ -207,11 +252,9 @@ func (m *Matcher) FindBestDrivers(ctx context.Context, pickupLat, pickupLng floa
 			if err != nil || status != interfaces.StatusAvailable {
 				continue
 			}
-			if ambTypeID != "" {
-				vType, err := m.LocStore.GetDriverVehicleType(driverID)
-				if err != nil || vType != ambTypeID {
-					continue
-				}
+			vType, ok := m.matchDriverVehicleType(driverID, ambTypeID)
+			if !ok {
+				continue
 			}
 			driverLat, driverLng, err := m.LocStore.GetLocation(driverID)
 			if err != nil {
@@ -221,7 +264,7 @@ func (m *Matcher) FindBestDrivers(ctx context.Context, pickupLat, pickupLng floa
 			// Only include drivers within the target radius (or allow fallback beyond targetRadius if 0 found so far)
 			if distKm <= targetRadius || len(available) == 0 {
 				seen[driverID] = true
-				available = append(available, driverInfo{id: driverID, lat: driverLat, lng: driverLng, distKm: distKm})
+				available = append(available, driverInfo{id: driverID, ambTypeID: vType, lat: driverLat, lng: driverLng, distKm: distKm})
 			}
 		}
 
@@ -276,6 +319,7 @@ func (m *Matcher) FindBestDrivers(ctx context.Context, pickupLat, pickupLng floa
 			mu.Lock()
 			candidates = append(candidates, Candidate{
 				DriverID:        d.id,
+				AmbTypeID:       d.ambTypeID,
 				ETASeconds:      route.DurationSeconds,
 				DistanceKm:      route.DistanceKm,
 				EncodedPolyline: route.Polyline,
@@ -317,10 +361,11 @@ func (m *Matcher) FindBestHospitalDriver(ctx context.Context, hospitalID string,
 	}
 
 	type scored struct {
-		id  string
-		km  float64
-		lat float64
-		lng float64
+		id        string
+		ambTypeID string
+		km        float64
+		lat       float64
+		lng       float64
 	}
 	var scoredList []scored
 	for _, driverID := range idByMobile {
@@ -328,11 +373,9 @@ func (m *Matcher) FindBestHospitalDriver(ctx context.Context, hospitalID string,
 		if err != nil || status != interfaces.StatusAvailable {
 			continue
 		}
-		if ambTypeID != "" {
-			vType, err := m.LocStore.GetDriverVehicleType(driverID)
-			if err != nil || vType != ambTypeID {
-				continue
-			}
+		vType, ok := m.matchDriverVehicleType(driverID, ambTypeID)
+		if !ok {
+			continue
 		}
 		lat, lng, err := m.LocStore.GetLocation(driverID)
 		if err != nil {
@@ -342,7 +385,7 @@ func (m *Matcher) FindBestHospitalDriver(ctx context.Context, hospitalID string,
 		if km > HospitalFirstRadiusKm {
 			continue
 		}
-		scoredList = append(scoredList, scored{id: driverID, km: km, lat: lat, lng: lng})
+		scoredList = append(scoredList, scored{id: driverID, ambTypeID: vType, km: km, lat: lat, lng: lng})
 	}
 	if len(scoredList) == 0 {
 		return none, false
@@ -358,6 +401,7 @@ func (m *Matcher) FindBestHospitalDriver(ctx context.Context, hospitalID string,
 		}
 		return Candidate{
 			DriverID:        s.id,
+			AmbTypeID:       s.ambTypeID,
 			ETASeconds:      route.DurationSeconds,
 			DistanceKm:      route.DistanceKm,
 			EncodedPolyline: route.Polyline,

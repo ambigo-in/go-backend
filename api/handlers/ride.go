@@ -71,6 +71,34 @@ func (h *RideHandler) surcharges(ctx context.Context) (emgMult, nightMult float6
 	return h.SettingsStore.Get(ctx).Multipliers()
 }
 
+// computeFareForType calculates the locked pricing breakdown for one ambulance
+// type at the booking's creation timestamp and pickup location.
+func (h *RideHandler) computeFareForType(
+	ctx context.Context,
+	pickupLat, pickupLng, distanceKm float64,
+	isEmergency bool,
+	at time.Time,
+	emgMult, nightMult float64,
+	ambType *admin.AmbulanceType,
+) (*string, *ride.Fare) {
+	effBase, pricingTiers, effShare, regionID := h.effectivePrice(ctx, pickupLat, pickupLng, ambType)
+	base := h.PricingEngine.CalculateBaseAndDistanceFare(distanceKm, effBase, pricingTiers)
+	emergency := h.PricingEngine.CalculateEmergencySurcharge(base, isEmergency, emgMult)
+	night := h.PricingEngine.CalculateNightSurcharge(base, at, nightMult)
+	totalAmount := payment.RoundRupees(base + emergency + night)
+	driverShareTotal := payment.RoundRupees(totalAmount * effShare / 100.0)
+
+	return regionID, &ride.Fare{
+		BaseFare:           effBase,
+		DistanceFare:       base - effBase,
+		EmergencySurcharge: emergency,
+		NightSurcharge:     night,
+		Total:              totalAmount,
+		DriverShare:        driverShareTotal,
+		Currency:           "INR",
+	}
+}
+
 // isBookingEmergency reports whether the ride was booked as an SOS/emergency.
 // In-flight stopped-vehicle safety escalations set EmergencyPriority=10 with
 // EmergencyType="stopped_vehicle" for ops alerting only and must never add an
@@ -210,7 +238,8 @@ func (h *RideHandler) HandleRequestRide(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Book Any: resolve to a type with nearby available drivers
+	// Book Any / SOS: confirm at least one eligible ambulance is available nearby,
+	// while leaving amb_type_id unset so dispatch broadcasts across all eligible types.
 	if req.AmbTypeID == "" {
 		maxCand := 10
 		if h.Dispatcher != nil && h.Dispatcher.MaxCandidates > 0 {
@@ -218,37 +247,13 @@ func (h *RideHandler) HandleRequestRide(w http.ResponseWriter, r *http.Request) 
 		}
 		candidates, err := h.Dispatcher.Matcher.FindBestDrivers(r.Context(), req.PickupLat, req.PickupLng, maxCand, "")
 		if err != nil || len(candidates) == 0 {
-			availableTypes := h.Dispatcher.Matcher.FindAvailableOtherTypes(req.PickupLat, req.PickupLng, "")
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":           http.StatusText(http.StatusNotFound),
 				"detail":          "No ambulances available nearby",
 				"code":            http.StatusNotFound,
-				"available_types": availableTypes,
-			})
-			return
-		}
-		for _, candidate := range candidates {
-			vType, err := h.Dispatcher.Matcher.LocStore.GetDriverVehicleType(candidate.DriverID)
-			if err != nil || vType == "" {
-				continue
-			}
-			if name, ok := h.Dispatcher.Matcher.AmbTypeNames[vType]; ok && (name == "Auto Riksha" || name == "Car Cab") {
-				continue
-			}
-			req.AmbTypeID = vType
-			break
-		}
-		if req.AmbTypeID == "" {
-			availableTypes := h.Dispatcher.Matcher.FindAvailableOtherTypes(req.PickupLat, req.PickupLng, "")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusNotFound)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error":           http.StatusText(http.StatusNotFound),
-				"detail":          "No eligible ambulances available nearby",
-				"code":            http.StatusNotFound,
-				"available_types": availableTypes,
+				"available_types": []string{},
 			})
 			return
 		}
@@ -266,6 +271,7 @@ func (h *RideHandler) HandleRequestRide(w http.ResponseWriter, r *http.Request) 
 		priority = 10
 	}
 
+	bookingAt := time.Now()
 	newRide := &ride.Ride{
 		UserID:            uidStr,
 		AmbTypeID:         optionalString(req.AmbTypeID),
@@ -275,6 +281,7 @@ func (h *RideHandler) HandleRequestRide(w http.ResponseWriter, r *http.Request) 
 		DropAddress:       req.DropAddress,
 		EmergencyPriority: priority,
 		PaymentMode:       paymentMode,
+		Time:              ride.TimeLog{CreatedAt: bookingAt},
 		Pickup: ride.GeoJSONPoint{
 			Type:        "Point",
 			Coordinates: []float64{req.PickupLng, req.PickupLat},
@@ -293,9 +300,46 @@ func (h *RideHandler) HandleRequestRide(w http.ResponseWriter, r *http.Request) 
 		newRide.Route = route
 	}
 
-	// Calculate estimated fare upfront and lock it in
+	distanceKm := 0.0
+	if newRide.Route != nil {
+		distanceKm = newRide.Route.DistanceKm
+	}
+	emgMult, nightMult := h.surcharges(r.Context())
+	isEmergency := isBookingEmergency(newRide)
+
+	// Calculate estimated fare upfront (per-type quotes for Book Any / SOS; single locked fare otherwise)
 	if newRide.AmbTypeID == nil || *newRide.AmbTypeID == "" {
-		log.Warn().Msg("Fare skipped: AmbTypeID is nil or empty")
+		ambTypes, err := h.AdminStore.ListAmbulanceTypes(r.Context())
+		if err != nil {
+			log.Error().Err(err).Msg("Failed to list ambulance types for Book Any pricing")
+			response.Error(w, "Failed to compute ambulance fares", http.StatusInternalServerError)
+			return
+		}
+		quotes := make(map[string]ride.TypeQuote, len(ambTypes))
+		for i := range ambTypes {
+			ambType := &ambTypes[i]
+			if dispatch.IsExcludedBookAnyTypeName(ambType.Name) {
+				continue
+			}
+			regionID, fare := h.computeFareForType(r.Context(), req.PickupLat, req.PickupLng, distanceKm, isEmergency, bookingAt, emgMult, nightMult, ambType)
+			quotes[ambType.ID] = ride.TypeQuote{
+				AmbTypeID: ambType.ID,
+				RegionID:  regionID,
+				Fare:      fare,
+			}
+		}
+		if len(quotes) == 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":           http.StatusText(http.StatusNotFound),
+				"detail":          "No eligible ambulances available nearby",
+				"code":            http.StatusNotFound,
+				"available_types": []string{},
+			})
+			return
+		}
+		newRide.TypeQuotes = quotes
 	} else {
 		ambType, err := h.AdminStore.GetAmbulanceTypeByID(r.Context(), *newRide.AmbTypeID)
 		if err != nil {
@@ -303,37 +347,10 @@ func (h *RideHandler) HandleRequestRide(w http.ResponseWriter, r *http.Request) 
 		} else if ambType == nil {
 			log.Warn().Str("amb_type_id", *newRide.AmbTypeID).Msg("Fare skipped: ambType not found")
 		} else {
-			distanceKm := 0.0
-			if newRide.Route != nil {
-				distanceKm = newRide.Route.DistanceKm
-			}
-
-			effBase, pricingTiers, effShare, regionID := h.effectivePrice(r.Context(), req.PickupLat, req.PickupLng, ambType)
+			regionID, fare := h.computeFareForType(r.Context(), req.PickupLat, req.PickupLng, distanceKm, isEmergency, bookingAt, emgMult, nightMult, ambType)
 			newRide.RegionID = regionID
-			log.Debug().Float64("base_fare", effBase).Float64("driver_share", effShare).Int("tiers", len(pricingTiers)).Float64("distance", distanceKm).Msg("Fare input")
-
-			// Calculate Total Fare
-			base := h.PricingEngine.CalculateBaseAndDistanceFare(distanceKm, effBase, pricingTiers)
-			emgMult, nightMult := h.surcharges(r.Context())
-			emergency := h.PricingEngine.CalculateEmergencySurcharge(base, newRide.EmergencyPriority > 0, emgMult)
-			night := h.PricingEngine.CalculateNightSurcharge(base, time.Now(), nightMult)
-			totalAmount := base + emergency + night
-			totalAmount = payment.RoundRupees(totalAmount)
-
-			// Calculate Driver Share (DriverShare is a percentage of whole total fare)
-			driverShareTotal := payment.RoundRupees(totalAmount * effShare / 100.0)
-
-			log.Debug().Float64("total", totalAmount).Float64("driver_share", driverShareTotal).Msg("Fare computed")
-
-			newRide.Fare = &ride.Fare{
-				BaseFare:           effBase,
-				DistanceFare:       base - effBase,
-				EmergencySurcharge: emergency,
-				NightSurcharge:     night,
-				Total:              totalAmount,
-				DriverShare:        driverShareTotal,
-				Currency:           "INR",
-			}
+			newRide.Fare = fare
+			log.Debug().Float64("total", fare.Total).Float64("driver_share", fare.DriverShare).Msg("Fare computed")
 		}
 	}
 

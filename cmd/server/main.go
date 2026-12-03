@@ -169,6 +169,7 @@ func main() {
 	dispatcher.MaxCandidates = appConfig.DispatchMaxCandidates
 	dispatcher.RadiusKm = appConfig.DispatchRadiusKm
 	dispatcher.OfferTimeoutSec = appConfig.DispatchOfferTimeoutSec
+	dispatcher.HospitalFirstEnabled = appConfig.DispatchHospitalFirst
 	dispatcher.StartStaleRideCleanup()
 	etaEngine := eta.NewETAEngine(routeClient, rideStore)
 	// Seed ETA snapshots (WATCH_RIDE) from the driver's last known GPS fix.

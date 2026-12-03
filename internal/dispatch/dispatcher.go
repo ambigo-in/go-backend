@@ -21,23 +21,26 @@ import (
 // recover pending offers reliably after reconnects or cold starts.
 type OfferStoreAPI interface {
 	UpsertOffer(ctx context.Context, rideID, driverID string, payload interface{}, offeredAt, expiresAt time.Time) error
+	GetOfferAssignment(ctx context.Context, rideID, driverID string) (*ride.OfferAssignment, error)
 	MarkOfferStatus(ctx context.Context, rideID, driverID, status string) error
 	WithdrawOtherOffers(ctx context.Context, rideID, winnerDriverID string) error
 	CloseRideOffers(ctx context.Context, rideID, status string) error
 }
 
 type Dispatcher struct {
-	Matcher         *Matcher
-	RideStore       RideStoreAPI
-	OfferStore      OfferStoreAPI
-	EventBus        *eventbus.InMemoryBus
-	WSManager       *websocket.Manager
-	MaxCandidates   int
-	RadiusKm        float64
-	OfferTimeoutSec int
+	Matcher              *Matcher
+	RideStore            RideStoreAPI
+	OfferStore           OfferStoreAPI
+	EventBus             *eventbus.InMemoryBus
+	WSManager            *websocket.Manager
+	MaxCandidates        int
+	RadiusKm             float64
+	OfferTimeoutSec      int
+	HospitalFirstEnabled bool
 
 	acceptChannels  map[string]chan string
 	declineChannels map[string]chan string
+	sentOffers      map[string]map[string]*ride.OfferAssignment
 	mu              sync.RWMutex
 }
 
@@ -46,7 +49,7 @@ type Dispatcher struct {
 type RideStoreAPI interface {
 	CreateRide(ctx context.Context, r *ride.Ride) error
 	GetRideByID(ctx context.Context, rideID string) (*ride.Ride, error)
-	AtomicAssignDriver(ctx context.Context, rideID, driverID string) error
+	AtomicAssignDriver(ctx context.Context, rideID, driverID string, assign *ride.OfferAssignment) error
 	CancelRide(ctx context.Context, rideID string, currentStatus ride.RideStatus, reason string, availableTypes ...[]string) error
 	UpdateDispatchMetadata(ctx context.Context, rideID string, meta *ride.DispatchMetadata) error
 	CancelStaleSearchingRides(ctx context.Context, maxAge time.Duration) (int64, error)
@@ -71,6 +74,7 @@ func NewDispatcher(matcher *Matcher, rideStore RideStoreAPI, eventBus *eventbus.
 		OfferTimeoutSec: 30,
 		acceptChannels:  make(map[string]chan string),
 		declineChannels: make(map[string]chan string),
+		sentOffers:      make(map[string]map[string]*ride.OfferAssignment),
 	}
 	wsManager.DeclineHandler = d
 	return d
@@ -162,7 +166,8 @@ func (d *Dispatcher) RequestRide(ctx context.Context, r *ride.Ride) error {
 func (d *Dispatcher) HandleDriverAccept(ctx context.Context, rideID string, driverID string) error {
 	reqID := requestid.FromContext(ctx)
 
-	err := d.RideStore.AtomicAssignDriver(ctx, rideID, driverID)
+	assign := d.resolveOfferAssignment(ctx, rideID, driverID)
+	err := d.RideStore.AtomicAssignDriver(ctx, rideID, driverID, assign)
 	if err != nil {
 		return err
 	}
@@ -224,7 +229,47 @@ func (d *Dispatcher) persistDispatchMetadata(rideID string, meta *ride.DispatchM
 	d.RideStore.UpdateDispatchMetadata(ctx, rideID, meta)
 }
 
-func (d *Dispatcher) publishOffer(p eventbus.RideDriverOfferedPayload) {
+func (d *Dispatcher) recordSentOffer(rideID, driverID string, assign *ride.OfferAssignment) {
+	if assign == nil || rideID == "" || driverID == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sentOffers == nil {
+		d.sentOffers = make(map[string]map[string]*ride.OfferAssignment)
+	}
+	if d.sentOffers[rideID] == nil {
+		d.sentOffers[rideID] = make(map[string]*ride.OfferAssignment)
+	}
+	d.sentOffers[rideID][driverID] = assign
+}
+
+func (d *Dispatcher) resolveOfferAssignment(ctx context.Context, rideID, driverID string) *ride.OfferAssignment {
+	d.mu.RLock()
+	var cached *ride.OfferAssignment
+	if byDriver, ok := d.sentOffers[rideID]; ok {
+		cached = byDriver[driverID]
+	}
+	d.mu.RUnlock()
+	if cached != nil {
+		return cached
+	}
+	if d.OfferStore != nil {
+		if assign, err := d.OfferStore.GetOfferAssignment(ctx, rideID, driverID); err == nil && assign != nil {
+			return assign
+		}
+	}
+	return nil
+}
+
+func (d *Dispatcher) publishOffer(p eventbus.RideDriverOfferedPayload, regionID *string, fareDetail *ride.Fare) {
+	if p.AmbTypeID != "" || regionID != nil || fareDetail != nil {
+		d.recordSentOffer(p.RideID, p.DriverID, &ride.OfferAssignment{
+			AmbTypeID: p.AmbTypeID,
+			RegionID:  regionID,
+			Fare:      fareDetail,
+		})
+	}
 	if d.OfferStore != nil {
 		now := time.Now().UTC()
 		expiresAt := now.Add(time.Duration(p.OfferExpiresIn) * time.Second)
@@ -248,6 +293,12 @@ func (d *Dispatcher) publishOffer(p eventbus.RideDriverOfferedPayload) {
 			"amb_type_id":           p.AmbTypeID,
 			"offered_at":            p.OfferedAt,
 			"offer_expires_in":      p.OfferExpiresIn,
+		}
+		if regionID != nil && *regionID != "" {
+			offerDoc["region_id"] = *regionID
+		}
+		if fareDetail != nil {
+			offerDoc["fare_detail"] = fareDetail
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if err := d.OfferStore.UpsertOffer(ctx, p.RideID, p.DriverID, offerDoc, now, expiresAt); err != nil {
@@ -315,6 +366,7 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 		d.mu.Lock()
 		delete(d.acceptChannels, rideIDStr)
 		delete(d.declineChannels, rideIDStr)
+		delete(d.sentOffers, rideIDStr)
 		d.mu.Unlock()
 	}()
 
@@ -352,12 +404,6 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 		dropoffLng = r.Drop.Coordinates[0]
 		dropoffLat = r.Drop.Coordinates[1]
 	}
-	fareVal := 0.0
-	driverShareVal := 0.0
-	if r.Fare != nil {
-		fareVal = r.Fare.Total
-		driverShareVal = r.Fare.DriverShare
-	}
 	tripDistanceKm := 0.0
 	tripDurationSeconds := 0
 	if r.Route != nil {
@@ -366,17 +412,42 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 	}
 	isSOS := r.EmergencyPriority > 0
 
-	// offerOne publishes a single offer and waits for accept/decline/timeout.
-	// Returns (accepted, aborted): accepted → caller assigns and returns;
-	// aborted → ride left SEARCHING, caller must stop the loop.
-	offerOne := func(candidate Candidate, idx, total int) (bool, bool) {
-		logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", candidate.DriverID).Int("eta", candidate.ETASeconds).Int("candidate", idx).Int("total", total).Str("request_id", reqID).Msg("Offering to driver")
+	type preparedOffer struct {
+		candidate Candidate
+		ambTypeID string
+		regionID  *string
+		fare      *ride.Fare
+	}
 
-		r.DispatchMetadata.OffersSent++
+	resolveOfferPricing := func(candAmbTypeID string) (string, *string, *ride.Fare, bool) {
+		if ambTypeID != "" {
+			return ambTypeID, r.RegionID, r.Fare, true
+		}
+		if len(r.TypeQuotes) > 0 {
+			if candAmbTypeID == "" {
+				return "", nil, nil, false
+			}
+			q, ok := r.TypeQuotes[candAmbTypeID]
+			if !ok || q.Fare == nil {
+				return "", nil, nil, false
+			}
+			return candAmbTypeID, q.RegionID, q.Fare, true
+		}
+		if candAmbTypeID != "" {
+			return candAmbTypeID, r.RegionID, r.Fare, true
+		}
+		return ambTypeID, r.RegionID, r.Fare, true
+	}
 
-		d.publishOffer(eventbus.RideDriverOfferedPayload{
+	buildOfferPayload := func(po preparedOffer) eventbus.RideDriverOfferedPayload {
+		fareVal, driverShareVal := 0.0, 0.0
+		if po.fare != nil {
+			fareVal = po.fare.Total
+			driverShareVal = po.fare.DriverShare
+		}
+		return eventbus.RideDriverOfferedPayload{
 			RideID:              rideIDStr,
-			DriverID:            candidate.DriverID,
+			DriverID:            po.candidate.DriverID,
 			UserID:              r.UserID,
 			PickupLat:           pickupLat2,
 			PickupLng:           pickupLng2,
@@ -384,19 +455,30 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 			DropoffLat:          dropoffLat,
 			DropoffLng:          dropoffLng,
 			DropAddress:         r.DropAddress,
-			ETASeconds:          candidate.ETASeconds,
-			PickupDistanceKm:    candidate.DistanceKm,
+			ETASeconds:          po.candidate.ETASeconds,
+			PickupDistanceKm:    po.candidate.DistanceKm,
 			TripDistanceKm:      tripDistanceKm,
 			TripDurationSeconds: tripDurationSeconds,
 			Fare:                fareVal,
 			DriverShare:         driverShareVal,
 			PaymentMode:         r.PaymentMode,
 			IsSOS:               isSOS,
-			AmbTypeID:           ambTypeID,
+			AmbTypeID:           po.ambTypeID,
 			OfferedAt:           time.Now().UTC().Format(time.RFC3339),
 			OfferExpiresIn:      offerTimeoutSec,
 			RequestID:           reqID,
-		})
+		}
+	}
+
+	// offerOne publishes a single offer and waits for accept/decline/timeout.
+	// Returns (accepted, aborted): accepted → caller assigns and returns;
+	// aborted → ride left SEARCHING, caller must stop the loop.
+	offerOne := func(po preparedOffer, idx, total int) (bool, bool) {
+		logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", po.candidate.DriverID).Int("eta", po.candidate.ETASeconds).Int("candidate", idx).Int("total", total).Str("request_id", reqID).Msg("Offering to driver")
+
+		r.DispatchMetadata.OffersSent++
+
+		d.publishOffer(buildOfferPayload(po), po.regionID, po.fare)
 
 		d.mu.RLock()
 		acceptCh := d.acceptChannels[rideIDStr]
@@ -411,24 +493,24 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 		for {
 			select {
 			case acceptedDriverID := <-acceptCh:
-				if acceptedDriverID == candidate.DriverID {
+				if acceptedDriverID == po.candidate.DriverID {
 					r.DispatchMetadata.AssignmentLatencyMs = int(time.Since(startTime).Milliseconds())
-					logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", candidate.DriverID).Str("request_id", reqID).Msg("Driver accepted the ride")
+					logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", po.candidate.DriverID).Str("request_id", reqID).Msg("Driver accepted the ride")
 					metrics.ObserveDispatchLatency(time.Since(startTime))
 					d.persistDispatchMetadata(rideIDStr, &r.DispatchMetadata)
 					return true, false
 				}
 				return false, false
 			case declinedDriverID := <-declineCh:
-				if declinedDriverID == candidate.DriverID {
+				if declinedDriverID == po.candidate.DriverID {
 					r.DispatchMetadata.OffersDeclined++
-					logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", candidate.DriverID).Str("request_id", reqID).Msg("Driver declined. Moving to next.")
+					logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", po.candidate.DriverID).Str("request_id", reqID).Msg("Driver declined. Moving to next.")
 				}
 				return false, false
 			case <-candidateTimer.C:
 				r.DispatchMetadata.OffersTimedOut++
-				d.markOfferStatus(rideIDStr, candidate.DriverID, "EXPIRED")
-				logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", candidate.DriverID).Str("request_id", reqID).Msg("Driver timed out. Moving to next.")
+				d.markOfferStatus(rideIDStr, po.candidate.DriverID, "EXPIRED")
+				logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", po.candidate.DriverID).Str("request_id", reqID).Msg("Driver timed out. Moving to next.")
 				return false, false
 			case <-checkTicker.C:
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -452,35 +534,33 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 	// ride left SEARCHING, caller must stop the loop. All-declined or window
 	// expiry returns (false, false) so the caller falls through to exhaustion.
 	offerBroadcast := func(candidates []Candidate) (bool, bool) {
-		total := len(candidates) + hospitalOffered
-		for i, c := range candidates {
-			logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", c.DriverID).Int("eta", c.ETASeconds).Int("candidate", i+1).Int("total", total).Str("request_id", reqID).Msg("Broadcasting to driver")
+		prepared := make([]preparedOffer, 0, len(candidates))
+		offeredCandidates := make([]Candidate, 0, len(candidates))
+		for _, c := range candidates {
+			oTypeID, oRegionID, oFare, ok := resolveOfferPricing(c.AmbTypeID)
+			if !ok {
+				logger.Log.Warn().Str("ride_id", rideIDStr).Str("driver_id", c.DriverID).Str("amb_type_id", c.AmbTypeID).Msg("Skipping broadcast offer: missing type pricing quote")
+				continue
+			}
+			prepared = append(prepared, preparedOffer{
+				candidate: c,
+				ambTypeID: oTypeID,
+				regionID:  oRegionID,
+				fare:      oFare,
+			})
+			offeredCandidates = append(offeredCandidates, c)
+		}
+		if len(prepared) == 0 {
+			return false, false
+		}
+
+		total := len(prepared) + hospitalOffered
+		for i, po := range prepared {
+			logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", po.candidate.DriverID).Int("eta", po.candidate.ETASeconds).Int("candidate", i+1).Int("total", total).Str("request_id", reqID).Msg("Broadcasting to driver")
 
 			r.DispatchMetadata.OffersSent++
 
-			d.publishOffer(eventbus.RideDriverOfferedPayload{
-				RideID:              rideIDStr,
-				DriverID:            c.DriverID,
-				UserID:              r.UserID,
-				PickupLat:           pickupLat2,
-				PickupLng:           pickupLng2,
-				PickupAddress:       r.PickupAddress,
-				DropoffLat:          dropoffLat,
-				DropoffLng:          dropoffLng,
-				DropAddress:         r.DropAddress,
-				ETASeconds:          c.ETASeconds,
-				PickupDistanceKm:    c.DistanceKm,
-				TripDistanceKm:      tripDistanceKm,
-				TripDurationSeconds: tripDurationSeconds,
-				Fare:                fareVal,
-				DriverShare:         driverShareVal,
-				PaymentMode:         r.PaymentMode,
-				IsSOS:               isSOS,
-				AmbTypeID:           ambTypeID,
-				OfferedAt:           time.Now().UTC().Format(time.RFC3339),
-				OfferExpiresIn:      offerTimeoutSec,
-				RequestID:           reqID,
-			})
+			d.publishOffer(buildOfferPayload(po), po.regionID, po.fare)
 		}
 
 		d.mu.RLock()
@@ -506,19 +586,19 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 				logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", acceptedDriverID).Str("request_id", reqID).Msg("Driver won broadcast")
 				metrics.ObserveDispatchLatency(time.Since(startTime))
 				d.persistDispatchMetadata(rideIDStr, &r.DispatchMetadata)
-				d.withdrawOthers(rideIDStr, candidates, acceptedDriverID, reqID)
+				d.withdrawOthers(rideIDStr, offeredCandidates, acceptedDriverID, reqID)
 				return true, false
 			case <-declineCh:
 				r.DispatchMetadata.OffersDeclined++
 				declined++
-				logger.Log.Info().Str("ride_id", rideIDStr).Int("declined", declined).Int("total", len(candidates)).Str("request_id", reqID).Msg("Broadcast decline")
-				if declined >= len(candidates) {
+				logger.Log.Info().Str("ride_id", rideIDStr).Int("declined", declined).Int("total", len(prepared)).Str("request_id", reqID).Msg("Broadcast decline")
+				if declined >= len(prepared) {
 					return false, false
 				}
 			case <-candidateTimer.C:
-				r.DispatchMetadata.OffersTimedOut += len(candidates) - declined
+				r.DispatchMetadata.OffersTimedOut += len(prepared) - declined
 				d.closeRideOffers(rideIDStr, "EXPIRED")
-				logger.Log.Info().Str("ride_id", rideIDStr).Int("declined", declined).Int("total", len(candidates)).Str("request_id", reqID).Msg("Broadcast window expired")
+				logger.Log.Info().Str("ride_id", rideIDStr).Int("declined", declined).Int("total", len(prepared)).Str("request_id", reqID).Msg("Broadcast window expired")
 				return false, false
 			case <-checkTicker.C:
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -533,19 +613,29 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 		}
 	}
 
-	// Phase 0 — hospital-first: single nearest MD-registered driver of the
-	// destination hospital within 10 km. Miss falls through to normal flow.
-	if hospitalID != "" {
+	// Phase 0 — hospital-first (env-gated via DISPATCH_HOSPITAL_FIRST):
+	// single nearest MD-registered driver of the destination hospital within
+	// 10 km. Disabled or miss falls through to normal flow.
+	if d.HospitalFirstEnabled && hospitalID != "" {
 		if hospCandidate, ok := d.Matcher.FindBestHospitalDriver(context.Background(), hospitalID, pickupLat, pickupLng, ambTypeID); ok {
-			offered[hospCandidate.DriverID] = true
-			hospitalOffered = 1
-			logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", hospCandidate.DriverID).Str("hospital_id", hospitalID).Str("request_id", reqID).Msg("Hospital-first offer")
-			accepted, aborted := offerOne(hospCandidate, 1, 1)
-			if aborted {
-				return
-			}
-			if accepted {
-				return
+			if oTypeID, oRegionID, oFare, priced := resolveOfferPricing(hospCandidate.AmbTypeID); priced {
+				offered[hospCandidate.DriverID] = true
+				hospitalOffered = 1
+				logger.Log.Info().Str("ride_id", rideIDStr).Str("driver_id", hospCandidate.DriverID).Str("hospital_id", hospitalID).Str("request_id", reqID).Msg("Hospital-first offer")
+				accepted, aborted := offerOne(preparedOffer{
+					candidate: hospCandidate,
+					ambTypeID: oTypeID,
+					regionID:  oRegionID,
+					fare:      oFare,
+				}, 1, 1)
+				if aborted {
+					return
+				}
+				if accepted {
+					return
+				}
+			} else {
+				logger.Log.Warn().Str("ride_id", rideIDStr).Str("driver_id", hospCandidate.DriverID).Str("amb_type_id", hospCandidate.AmbTypeID).Msg("Skipping hospital-first offer: missing type pricing quote")
 			}
 		}
 	}
@@ -569,7 +659,10 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 	if err != nil || len(candidates) == 0 {
 		if hospitalOffered == 0 {
 			d.closeRideOffers(rideIDStr, "EXPIRED")
-			availableTypes := d.Matcher.FindAvailableOtherTypes(pickupLat, pickupLng, ambTypeID)
+			var availableTypes []string
+			if ambTypeID != "" {
+				availableTypes = d.Matcher.FindAvailableOtherTypes(pickupLat, pickupLng, ambTypeID)
+			}
 			logger.Log.Warn().Str("ride_id", rideIDStr).Str("request_id", reqID).Msg("No drivers found. Cancelling.")
 			d.RideStore.CancelRide(context.Background(), rideIDStr, ride.StatusSearching, "no_drivers", availableTypes)
 			d.EventBus.PublishEvent(eventbus.ChannelRideCancelled, eventbus.RideCancelledPayload{
@@ -601,7 +694,10 @@ func (d *Dispatcher) startMatchingLoop(r *ride.Ride, reqID string) {
 	r.DispatchMetadata.AssignmentLatencyMs = int(time.Since(startTime).Milliseconds())
 	d.persistDispatchMetadata(rideIDStr, &r.DispatchMetadata)
 
-	availableTypes := d.Matcher.FindAvailableOtherTypes(pickupLat, pickupLng, ambTypeID)
+	var availableTypes []string
+	if ambTypeID != "" {
+		availableTypes = d.Matcher.FindAvailableOtherTypes(pickupLat, pickupLng, ambTypeID)
+	}
 	logger.Log.Warn().Str("ride_id", rideIDStr).Str("request_id", reqID).Msg("All candidates exhausted. Cancelling.")
 	d.RideStore.CancelRide(context.Background(), rideIDStr, ride.StatusSearching, "all_drivers_exhausted", availableTypes)
 

@@ -776,12 +776,55 @@ func (s *Store) GetRideRegionID(ctx context.Context, rideID string) (*string, er
 	return v, nil
 }
 
-// AtomicAssignDriver safely assigns a driver to a ride ONLY if the ride is still SEARCHING.
+// AtomicAssignDriver safely assigns a driver to a ride ONLY if the ride is still SEARCHING,
+// atomically stamping the winning offer's ambulance type, region, and fare when not already locked.
 // Prevents double-booking. Uses single-statement CAS: UPDATE ... WHERE id=$1::uuid AND status='SEARCHING'
-func (s *Store) AtomicAssignDriver(ctx context.Context, rideID string, driverID string) error {
+func (s *Store) AtomicAssignDriver(ctx context.Context, rideID string, driverID string, assign *OfferAssignment) error {
+	var ambTypeIDArg, regionIDArg interface{}
+	var fareBaseArg, fareDistArg, fareEmgArg, fareNightArg, fareWaitArg, fareTotalArg, fareShareArg, fareCurrencyArg interface{}
+	if assign != nil {
+		if assign.AmbTypeID != "" {
+			ambTypeIDArg = assign.AmbTypeID
+		}
+		if assign.RegionID != nil && *assign.RegionID != "" {
+			regionIDArg = *assign.RegionID
+		}
+		if assign.Fare != nil {
+			fareBaseArg = assign.Fare.BaseFare
+			fareDistArg = assign.Fare.DistanceFare
+			fareEmgArg = assign.Fare.EmergencySurcharge
+			fareNightArg = assign.Fare.NightSurcharge
+			fareWaitArg = assign.Fare.WaitingCharge
+			fareTotalArg = assign.Fare.Total
+			fareShareArg = assign.Fare.DriverShare
+			if assign.Fare.Currency != "" {
+				fareCurrencyArg = assign.Fare.Currency
+			}
+		}
+	}
+
 	tag, err := s.db.Exec(ctx,
-		`UPDATE rides SET status='ASSIGNED', driver_id=$2::uuid, assigned_at=now() WHERE id=$1::uuid AND status='SEARCHING' RETURNING *`,
+		`UPDATE rides
+		 SET status='ASSIGNED',
+		     driver_id=$2::uuid,
+		     assigned_at=now(),
+		     amb_type_id=COALESCE(amb_type_id, $3::uuid),
+		     region_id=COALESCE(region_id, $4::uuid),
+		     fare_base=COALESCE(fare_base, $5::numeric),
+		     fare_distance=COALESCE(fare_distance, $6::numeric),
+		     fare_emergency=COALESCE(fare_emergency, $7::numeric),
+		     fare_night=COALESCE(fare_night, $8::numeric),
+		     fare_waiting=COALESCE(fare_waiting, $9::numeric),
+		     fare_total=COALESCE(fare_total, $10::numeric),
+		     fare_driver_share=COALESCE(fare_driver_share, $11::numeric),
+		     fare_currency=COALESCE(NULLIF(fare_currency, ''), NULLIF($12::text, ''), 'INR')
+		 WHERE id=$1::uuid
+		   AND status='SEARCHING'
+		   AND (amb_type_id IS NOT NULL OR $3::uuid IS NOT NULL)
+		 RETURNING *`,
 		rideID, driverID,
+		ambTypeIDArg, regionIDArg,
+		fareBaseArg, fareDistArg, fareEmgArg, fareNightArg, fareWaitArg, fareTotalArg, fareShareArg, fareCurrencyArg,
 	)
 	if err != nil {
 		return err
