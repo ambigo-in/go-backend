@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"net/http"
+	"time"
 
+	"ambigo-backend/api/middleware"
 	"ambigo-backend/api/response"
 	"ambigo-backend/config"
 	"ambigo-backend/internal/auth"
@@ -53,6 +55,14 @@ func ServeWS(manager *websocket.Manager, cfg *config.AppConfig, w http.ResponseW
 	if err != nil {
 		log.Error().Err(err).Msg("WebSocket auth failed")
 		response.Error(w, "Unauthorized: invalid token", http.StatusUnauthorized)
+		return
+	}
+	var issuedAt time.Time
+	if claims.IssuedAt != nil {
+		issuedAt = claims.IssuedAt.Time
+	}
+	if middleware.IsUserTokenRevoked(claims.ID, issuedAt) {
+		response.Error(w, "Unauthorized: account has been deleted", http.StatusUnauthorized)
 		return
 	}
 

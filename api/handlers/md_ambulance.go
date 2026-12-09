@@ -12,6 +12,7 @@ import (
 	"ambigo-backend/internal/auth"
 	"ambigo-backend/internal/eventbus"
 	"ambigo-backend/internal/ids"
+	"ambigo-backend/internal/logger"
 	"ambigo-backend/internal/requestid"
 )
 
@@ -170,7 +171,8 @@ func (h *MDAmbulanceHandler) HandleSetNumberActive(w http.ResponseWriter, r *htt
 			response.Error(w, "Number link not found under this ambulance", http.StatusNotFound)
 			return
 		}
-		response.Error(w, "Failed to update: "+err.Error(), http.StatusConflict)
+		logger.Log.Warn().Err(err).Str("ambulance_id", req.AmbulanceID).Msg("Failed to update MD ambulance driver status")
+		response.Error(w, "Failed to update", http.StatusConflict)
 		return
 	}
 	// Keep verified driver row in sync when its active link changes.

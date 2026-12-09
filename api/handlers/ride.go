@@ -231,7 +231,7 @@ func (h *RideHandler) HandleRequestRide(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		response.Error(w, err.Error(), http.StatusBadRequest)
+		response.Error(w, "Invalid request payload", http.StatusBadRequest)
 		return
 	}
 	if !response.Validate(w, &req) {
@@ -369,7 +369,8 @@ func (h *RideHandler) HandleRequestRide(w http.ResponseWriter, r *http.Request) 
 
 	// This triggers the database creation and starts the matching loop
 	if err := h.Dispatcher.RequestRide(r.Context(), newRide); err != nil {
-		response.Error(w, "Failed to request ride: "+err.Error(), http.StatusInternalServerError)
+		log.Error().Err(err).Str("user_id", uidStr).Msg("Failed to request ride")
+		response.Error(w, "Failed to request ride", http.StatusInternalServerError)
 		return
 	}
 
@@ -400,7 +401,8 @@ func (h *RideHandler) HandleDriverAccept(w http.ResponseWriter, r *http.Request)
 	// Send to dispatcher
 	err := h.Dispatcher.HandleDriverAccept(r.Context(), rideID, driverID)
 	if err != nil {
-		response.Error(w, "Failed to accept ride: "+err.Error(), http.StatusConflict)
+		logger.Log.Warn().Err(err).Str("ride_id", rideID).Str("driver_id", driverID).Msg("Failed to accept ride")
+		response.Error(w, "Failed to accept ride", http.StatusConflict)
 		return
 	}
 
@@ -440,7 +442,8 @@ func (h *RideHandler) HandleArrive(w http.ResponseWriter, r *http.Request) {
 
 	err = h.Dispatcher.RideStore.UpdateRideStatus(r.Context(), rideID, ride.StatusAssigned, ride.StatusArrived)
 	if err != nil {
-		response.Error(w, "Failed to arrive at pickup: "+err.Error(), http.StatusBadRequest)
+		logger.Log.Warn().Err(err).Str("ride_id", rideID).Str("request_id", reqID).Msg("Failed to arrive at pickup")
+		response.Error(w, "Failed to arrive at pickup", http.StatusBadRequest)
 		return
 	}
 	h.EventBus.PublishEvent(eventbus.ChannelRideArrived, eventbus.RideStatusChangedPayload{
@@ -526,7 +529,8 @@ func (h *RideHandler) HandleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	err = h.Dispatcher.RideStore.UpdateRideStatus(r.Context(), rideID, rideData.Status, ride.StatusInProgress)
 	if err != nil {
-		response.Error(w, "Failed to start ride: "+err.Error(), http.StatusBadRequest)
+		logger.Log.Warn().Err(err).Str("ride_id", rideID).Str("request_id", reqID).Msg("Failed to start ride")
+		response.Error(w, "Failed to start ride", http.StatusBadRequest)
 		return
 	}
 	h.EventBus.PublishEvent(eventbus.ChannelRideStarted, eventbus.RideStatusChangedPayload{
@@ -589,7 +593,8 @@ func (h *RideHandler) HandleComplete(w http.ResponseWriter, r *http.Request) {
 	if rideData.Status == ride.StatusCompleted {
 		existing, perr := h.PaymentStore.FindPaymentByRideID(r.Context(), rideID)
 		if perr != nil {
-			response.Error(w, "Failed to complete ride: "+perr.Error(), http.StatusInternalServerError)
+			logger.Log.Error().Err(perr).Str("ride_id", rideID).Str("request_id", reqID).Msg("Failed to look up payment for completed ride")
+			response.Error(w, "Failed to complete ride", http.StatusInternalServerError)
 			return
 		}
 		if existing == nil {
@@ -834,7 +839,7 @@ func (h *RideHandler) HandleComplete(w http.ResponseWriter, r *http.Request) {
 	if existing, err := h.PaymentStore.FindPaymentByRideID(r.Context(), rideID); err != nil {
 		logger.Log.Error().Err(err).Str("ride_id", rideID).Str("request_id", reqID).Msg("Duplicate-payment check failed")
 		restoreDiscount()
-		response.Error(w, "Failed to complete ride: "+err.Error(), http.StatusInternalServerError)
+		response.Error(w, "Failed to complete ride", http.StatusInternalServerError)
 		return
 	} else if existing != nil {
 		restoreDiscount()
@@ -975,7 +980,7 @@ func (h *RideHandler) HandleComplete(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		logger.Log.Error().Err(err).Str("ride_id", rideID).Str("request_id", reqID).Msg("Failed to complete ride transaction")
-		response.Error(w, "Failed to complete ride: "+err.Error(), http.StatusInternalServerError)
+		response.Error(w, "Failed to complete ride", http.StatusInternalServerError)
 		return
 	}
 
@@ -1081,7 +1086,8 @@ func (h *RideHandler) HandleCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	err = h.Dispatcher.RideStore.CancelRide(r.Context(), rideID, rideData.Status, cancelReason)
 	if err != nil {
-		response.Error(w, "Failed to cancel ride: "+err.Error(), http.StatusBadRequest)
+		logger.Log.Warn().Err(err).Str("ride_id", rideID).Str("request_id", reqID).Msg("Failed to cancel ride")
+		response.Error(w, "Failed to cancel ride", http.StatusBadRequest)
 		return
 	}
 	if h.Dispatcher.OfferStore != nil {
@@ -1124,7 +1130,8 @@ func (h *RideHandler) HandleGetHistory(w http.ResponseWriter, r *http.Request) {
 
 	rides, err := h.Dispatcher.RideStore.GetRideHistory(r.Context(), uidStr, role, limit, skip)
 	if err != nil {
-		response.Error(w, "Failed to fetch history: "+err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("user_id", uidStr).Msg("Failed to fetch ride history")
+		response.Error(w, "Failed to fetch history", http.StatusInternalServerError)
 		return
 	}
 
@@ -1164,7 +1171,8 @@ func (h *RideHandler) HandleGetCurrentRide(w http.ResponseWriter, r *http.Reques
 	}
 
 	if err != nil {
-		response.Error(w, "Failed to fetch ride: "+err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("ride_id", req.RideID).Str("user_id", uidStr).Msg("Failed to fetch current ride")
+		response.Error(w, "Failed to fetch ride", http.StatusInternalServerError)
 		return
 	}
 
@@ -1247,7 +1255,8 @@ func (h *RideHandler) HandleGetRecentCompletedRide(w http.ResponseWriter, r *htt
 		rideData, err = h.Dispatcher.RideStore.GetLatestCompletedRide(r.Context(), uidStr, req.RideID, &cutoff)
 	}
 	if err != nil {
-		response.Error(w, "Failed to fetch ride history: "+err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("user_id", uidStr).Msg("Failed to fetch recent completed ride")
+		response.Error(w, "Failed to fetch ride history", http.StatusInternalServerError)
 		return
 	}
 
@@ -1291,6 +1300,23 @@ func (h *RideHandler) HandleGetRecentCompletedRide(w http.ResponseWriter, r *htt
 }
 
 // HandleGetDriverDetails is used by the User App to get the driver's info
+type rideDriverDetails struct {
+	ID                 string             `json:"_id"`
+	Name               string             `json:"name"`
+	Mobile             string             `json:"mobile"`
+	Photo              string             `json:"photo"`
+	VehicleType        string             `json:"vehicle_type"`
+	VehicleReg         string             `json:"vehicle_registration"`
+	Location           *auth.GeoJSONPoint `json:"location,omitempty"`
+	LastLocationUpdate *time.Time         `json:"last_location_update,omitempty"`
+}
+
+type rideUserDetails struct {
+	ID     string `json:"_id"`
+	Name   string `json:"name"`
+	Mobile string `json:"mobile"`
+}
+
 func (h *RideHandler) HandleGetDriverDetails(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RideID string `json:"ride_id" validate:"required"`
@@ -1354,7 +1380,16 @@ func (h *RideHandler) HandleGetDriverDetails(w http.ResponseWriter, r *http.Requ
 	h.publishOngoingDriverLocation(rideData, driver, callerID)
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(driver)
+	json.NewEncoder(w).Encode(rideDriverDetails{
+		ID:                 driver.ID,
+		Name:               driver.Name,
+		Mobile:             driver.Mobile,
+		Photo:              driver.Photo,
+		VehicleType:        driver.VehicleType,
+		VehicleReg:         driver.VehicleReg,
+		Location:           driver.Location,
+		LastLocationUpdate: driver.LastLocationUpdate,
+	})
 }
 
 // publishOngoingDriverLocation pushes the resolved driver coordinates onto
@@ -1435,7 +1470,11 @@ func (h *RideHandler) HandleGetUserDetails(w http.ResponseWriter, r *http.Reques
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(user)
+	json.NewEncoder(w).Encode(rideUserDetails{
+		ID:     user.ID,
+		Name:   user.Name,
+		Mobile: user.Mobile,
+	})
 }
 
 func (h *RideHandler) HandleRoutePreview(w http.ResponseWriter, r *http.Request) {

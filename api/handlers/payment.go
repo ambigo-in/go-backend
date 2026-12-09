@@ -279,7 +279,7 @@ func (h *PaymentHandler) HandleProcessUserPayment(w http.ResponseWriter, r *http
 	// before crediting anyone. Fail closed on any doubt.
 	if err := h.verifyCapturedAmount(pmt, req.RzpPaymentID); err != nil {
 		logger.Log.Error().Err(err).Str("payment_id", req.PaymentID).Str("request_id", reqID).Msg("Captured amount verification failed")
-		response.Error(w, "Payment verification failed: "+err.Error(), http.StatusConflict)
+		response.Error(w, "Payment verification failed", http.StatusConflict)
 		return
 	}
 

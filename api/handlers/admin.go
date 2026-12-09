@@ -157,7 +157,6 @@ func (h *AdminHandler) HandleAdminRegister(w http.ResponseWriter, r *http.Reques
 	req.Username = strings.TrimSpace(req.Username)
 	req.Name = strings.TrimSpace(req.Name)
 	req.Mobile = strings.TrimSpace(req.Mobile)
-	req.Role = strings.TrimSpace(req.Role)
 
 	if len(req.Username) < 3 {
 		response.Error(w, "Username must be at least 3 characters", http.StatusBadRequest)
@@ -168,13 +167,24 @@ func (h *AdminHandler) HandleAdminRegister(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// If no super_admin exists in the system, first registered admin becomes super_admin
-	count, _ := h.Store.CountActiveSuperAdmins(r.Context())
-	if count == 0 {
-		req.Role = "super_admin"
-	} else if req.Role == "" || (req.Role != "admin" && req.Role != "super_admin") {
-		req.Role = "admin"
+	if h.Store == nil {
+		response.Error(w, "Internal error checking admin state", http.StatusInternalServerError)
+		return
 	}
+
+	// Only allow self-registration for the initial bootstrap super_admin when none exist.
+	// Once a super_admin exists, all staff must be created by an authenticated super_admin.
+	count, err := h.Store.CountActiveSuperAdmins(r.Context())
+	if err != nil {
+		logger.Log.Error().Err(err).Msg("Failed to check active super_admin count during registration")
+		response.Error(w, "Internal error checking admin state", http.StatusInternalServerError)
+		return
+	}
+	if count > 0 {
+		response.Error(w, "Public admin registration is disabled", http.StatusForbidden)
+		return
+	}
+	req.Role = "super_admin"
 
 	exists, err := h.Store.CheckAdminUsernameExists(r.Context(), req.Username, "")
 	if err != nil {
@@ -427,7 +437,8 @@ func (h *AdminHandler) HandleCreateAmbulanceType(w http.ResponseWriter, r *http.
 	}
 
 	if err := h.Store.CreateAmbulanceType(r.Context(), &amb); err != nil {
-		response.Error(w, "Failed to create: "+err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("request_id", reqID).Msg("Failed to create ambulance type")
+		response.Error(w, "Failed to create ambulance type", http.StatusInternalServerError)
 		return
 	}
 
@@ -445,7 +456,8 @@ func (h *AdminHandler) HandleCreateAmbulanceType(w http.ResponseWriter, r *http.
 func (h *AdminHandler) HandleListAmbulanceTypes(w http.ResponseWriter, r *http.Request) {
 	list, err := h.Store.ListAmbulanceTypes(r.Context())
 	if err != nil {
-		response.Error(w, "Failed to fetch list: "+err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Msg("Failed to fetch ambulance types")
+		response.Error(w, "Failed to fetch ambulance types", http.StatusInternalServerError)
 		return
 	}
 
@@ -463,7 +475,8 @@ func (h *AdminHandler) HandleDeleteAmbulanceType(w http.ResponseWriter, r *http.
 
 	err := h.Store.DeleteAmbulanceType(r.Context(), idStr)
 	if err != nil {
-		response.Error(w, "Failed to delete: "+err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("amb_type_id", idStr).Str("request_id", reqID).Msg("Failed to delete ambulance type")
+		response.Error(w, "Failed to delete ambulance type", http.StatusInternalServerError)
 		return
 	}
 
@@ -901,7 +914,8 @@ func (h *AdminHandler) HandleAcceptDriver(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := h.AuthStore.ApproveDriver(r.Context(), &driver); err != nil {
-		response.Error(w, "Failed to approve driver: "+err.Error(), http.StatusBadRequest)
+		logger.Log.Error().Err(err).Str("driver_id", driver.ID).Str("request_id", reqID).Msg("Failed to approve driver")
+		response.Error(w, "Failed to approve driver", http.StatusBadRequest)
 		return
 	}
 
@@ -1361,7 +1375,8 @@ func (h *AdminHandler) HandleUpdateAmbulanceType(w http.ResponseWriter, r *http.
 
 	existing, err := h.Store.GetAmbulanceTypeByID(r.Context(), req.ID)
 	if err != nil {
-		response.Error(w, "Failed to fetch ambulance type: "+err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("amb_type_id", req.ID).Msg("Failed to fetch ambulance type")
+		response.Error(w, "Failed to fetch ambulance type", http.StatusInternalServerError)
 		return
 	}
 	if existing == nil {

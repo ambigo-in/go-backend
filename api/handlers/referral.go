@@ -6,6 +6,7 @@ import (
 
 	"ambigo-backend/api/middleware"
 	"ambigo-backend/api/response"
+	"ambigo-backend/internal/logger"
 	"ambigo-backend/internal/referral"
 )
 
@@ -77,7 +78,8 @@ func (h *ReferralHandler) HandleGetRewards(w http.ResponseWriter, r *http.Reques
 
 	rewards, err := h.Service.GetRewards(r.Context(), entityID, role)
 	if err != nil {
-		response.Error(w, "Failed to fetch rewards: "+err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("entity_id", entityID).Msg("Failed to fetch referral rewards")
+		response.Error(w, "Failed to fetch rewards", http.StatusInternalServerError)
 		return
 	}
 

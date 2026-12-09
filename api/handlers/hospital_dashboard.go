@@ -12,6 +12,7 @@ import (
 	"ambigo-backend/internal/admin"
 	"ambigo-backend/internal/auth"
 	"ambigo-backend/internal/eventbus"
+	"ambigo-backend/internal/logger"
 	"ambigo-backend/internal/requestid"
 	"ambigo-backend/internal/ride"
 	"ambigo-backend/internal/websocket"
@@ -27,6 +28,7 @@ type HospitalDashboardHandler struct {
 	WSManager     *websocket.Manager
 	Realtime      RealtimePublisher
 	EventBus      *eventbus.InMemoryBus
+	findAttendant func(ctx context.Context, id string) (*auth.AmbulanceAttendant, error)
 }
 
 func NewHospitalDashboardHandler(rideStore *ride.Store, hospitalStore *admin.HospitalStore, adminStore *admin.Store, authStore *auth.Store, wsManager *websocket.Manager, bus *eventbus.InMemoryBus) *HospitalDashboardHandler {
@@ -38,6 +40,42 @@ func NewHospitalDashboardHandler(rideStore *ride.Store, hospitalStore *admin.Hos
 		WSManager:     wsManager,
 		EventBus:      bus,
 	}
+}
+
+func (h *HospitalDashboardHandler) lookupActiveAttendant(ctx context.Context, attendantID string) (*auth.AmbulanceAttendant, int, string) {
+	if !ids.IsValid(attendantID) {
+		return nil, http.StatusUnauthorized, "Unauthorized"
+	}
+	lookup := h.findAttendant
+	if lookup == nil {
+		if h.AuthStore == nil {
+			return nil, http.StatusInternalServerError, "Internal server error"
+		}
+		lookup = h.AuthStore.FindAmbulanceAttendantByID
+	}
+	att, err := lookup(ctx, attendantID)
+	if err != nil {
+		logger.Log.Error().Err(err).Str("attendant_id", attendantID).Msg("Failed to lookup paramedic")
+		return nil, http.StatusInternalServerError, "Failed to verify paramedic assignment"
+	}
+	if att == nil || !att.Active {
+		return nil, http.StatusForbidden, "Forbidden: paramedic account is inactive or not found"
+	}
+	return att, 0, ""
+}
+
+func (h *HospitalDashboardHandler) authorizeAttendantForRide(ctx context.Context, attendantID string, rideDoc *ride.Ride) (int, string) {
+	att, statusCode, errMsg := h.lookupActiveAttendant(ctx, attendantID)
+	if errMsg != "" {
+		return statusCode, errMsg
+	}
+	if att.AssignedDriverID == nil || *att.AssignedDriverID == "" {
+		return http.StatusForbidden, "Forbidden: paramedic is not assigned to a driver"
+	}
+	if rideDoc.DriverID == nil || *rideDoc.DriverID != *att.AssignedDriverID {
+		return http.StatusForbidden, "Forbidden: not assigned to this ride's driver"
+	}
+	return 0, ""
 }
 
 func hospitalIDFromContext(r *http.Request) (string, bool) {
@@ -428,6 +466,10 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 		response.Error(w, "ride_id required", http.StatusBadRequest)
 		return
 	}
+	if !ids.IsValid(rideID) {
+		response.Error(w, "Invalid ride_id", http.StatusBadRequest)
+		return
+	}
 	level := strings.ToLower(req.Level)
 	if level == "" {
 		response.Error(w, "level required: stable|serious|critical|worsening", http.StatusBadRequest)
@@ -438,22 +480,23 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 		return
 	}
 	rideDoc, err := h.RideStore.GetRideByID(r.Context(), rideID)
-	if err != nil || rideDoc == nil {
+	if err != nil {
+		logger.Log.Error().Err(err).Str("ride_id", rideID).Msg("Failed to fetch ride for condition update")
+		response.Error(w, "Failed to fetch ride", http.StatusInternalServerError)
+		return
+	}
+	if rideDoc == nil {
 		response.Error(w, "Ride not found", http.StatusNotFound)
 		return
 	}
 	source := "user"
 	if role == "attendant" {
 		source = "attendant"
-		if ids.IsValid(userID) {
-			if att, _ := h.AuthStore.FindAmbulanceAttendantByID(r.Context(), userID); att != nil && att.AssignedDriverID != nil && rideDoc.DriverID != nil {
-				if *att.AssignedDriverID != *rideDoc.DriverID {
-					response.Error(w, "Forbidden: not assigned to this ride's driver", http.StatusForbidden)
-					return
-				}
-			}
+		if statusCode, errMsg := h.authorizeAttendantForRide(r.Context(), userID, rideDoc); errMsg != "" {
+			response.Error(w, errMsg, statusCode)
+			return
 		}
-	} else if rideDoc.UserID != userID {
+	} else if role != "user" || rideDoc.UserID != userID {
 		response.Error(w, "Forbidden: not ride owner", http.StatusForbidden)
 		return
 	}
@@ -501,7 +544,9 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 			"severity": upd.Severity,
 			"note":     req.Note,
 		}
-		h.WSManager.SendToClient("driver", *rideDoc.DriverID, "CONDITION_UPDATE", condPayload)
+		if h.WSManager != nil {
+			h.WSManager.SendToClient("driver", *rideDoc.DriverID, "CONDITION_UPDATE", condPayload)
+		}
 		if h.Realtime != nil {
 			h.Realtime.PublishToDriver(*rideDoc.DriverID, "CONDITION_UPDATE", condPayload)
 		}
@@ -514,7 +559,9 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 			"severity": upd.Severity,
 			"note":     req.Note,
 		}
-		h.WSManager.SendToRideWatchers(rideID, "CONDITION_UPDATE", condPayload)
+		if h.WSManager != nil {
+			h.WSManager.SendToRideWatchers(rideID, "CONDITION_UPDATE", condPayload)
+		}
 		if h.Realtime != nil {
 			h.Realtime.PublishToRide(rideID, "CONDITION_UPDATE", condPayload)
 		}
@@ -524,6 +571,11 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 }
 
 func (h *HospitalDashboardHandler) HandleAttendantHospitalContact(w http.ResponseWriter, r *http.Request) {
+	attendantID, _ := r.Context().Value(middleware.UserIDKey).(string)
+	if !ids.IsValid(attendantID) {
+		response.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
 	var req struct {
 		RideID string `json:"ride_id"`
 	}
@@ -531,9 +583,22 @@ func (h *HospitalDashboardHandler) HandleAttendantHospitalContact(w http.Respons
 		response.Error(w, "ride_id required", http.StatusBadRequest)
 		return
 	}
+	if !ids.IsValid(req.RideID) {
+		response.Error(w, "Invalid ride_id", http.StatusBadRequest)
+		return
+	}
 	rideDoc, err := h.RideStore.GetRideByID(r.Context(), req.RideID)
-	if err != nil || rideDoc == nil {
+	if err != nil {
+		logger.Log.Error().Err(err).Str("ride_id", req.RideID).Msg("Failed to fetch ride for attendant hospital contact")
+		response.Error(w, "Failed to fetch ride", http.StatusInternalServerError)
+		return
+	}
+	if rideDoc == nil {
 		response.Error(w, "Ride not found", http.StatusNotFound)
+		return
+	}
+	if statusCode, errMsg := h.authorizeAttendantForRide(r.Context(), attendantID, rideDoc); errMsg != "" {
+		response.Error(w, errMsg, statusCode)
 		return
 	}
 	if rideDoc.HospitalID == nil {
@@ -541,8 +606,14 @@ func (h *HospitalDashboardHandler) HandleAttendantHospitalContact(w http.Respons
 		return
 	}
 	hid := *rideDoc.HospitalID
-	hospital, _ := h.HospitalStore.FindByID(r.Context(), hid)
-	md, _ := h.AuthStore.FindHospitalMDByHospitalID(r.Context(), hid)
+	var hospital *admin.Hospital
+	if h.HospitalStore != nil {
+		hospital, _ = h.HospitalStore.FindByID(r.Context(), hid)
+	}
+	var md *auth.HospitalMD
+	if h.AuthStore != nil {
+		md, _ = h.AuthStore.FindHospitalMDByHospitalID(r.Context(), hid)
+	}
 	var officialNumber, email, hospitalName string
 	if hospital != nil {
 		hospitalName = hospital.Name["en_US"]
@@ -566,35 +637,32 @@ func (h *HospitalDashboardHandler) HandleAttendantHospitalContact(w http.Respons
 
 func (h *HospitalDashboardHandler) HandleAttendantCurrentRide(w http.ResponseWriter, r *http.Request) {
 	attendantIDStr, _ := r.Context().Value(middleware.UserIDKey).(string)
-	if attendantIDStr != "" {
-		if ids.IsValid(attendantIDStr) {
-			if att, _ := h.AuthStore.FindAmbulanceAttendantByID(r.Context(), attendantIDStr); att != nil && att.AssignedDriverID != nil {
-				// Find current ride for the assigned driver
-				ride, _ := h.RideStore.GetCurrentRide(r.Context(), *att.AssignedDriverID, "driver")
-				if ride != nil {
-					if ups, err := h.RideStore.ListConditionUpdates(r.Context(), ride.ID); err == nil {
-						ride.ConditionUpdates = ups
-					}
-					w.Header().Set("Content-Type", "application/json")
-					json.NewEncoder(w).Encode(map[string]interface{}{"found": true, "ride": ride})
-					return
-				}
-			}
-		}
+	att, statusCode, errMsg := h.lookupActiveAttendant(r.Context(), attendantIDStr)
+	if errMsg != "" {
+		response.Error(w, errMsg, statusCode)
+		return
 	}
-	// Fallback: most recent active ride (for demo / unassigned attendant)
-	statuses := []ride.RideStatus{ride.StatusInProgress, ride.StatusAssigned, ride.StatusArrived, ride.StatusSearching}
-	rides, err := h.RideStore.ListRidesByStatus(r.Context(), statuses, 1, 0)
-	if err != nil || len(rides) == 0 {
+	if att.AssignedDriverID == nil || !ids.IsValid(*att.AssignedDriverID) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"found": false})
 		return
 	}
-	if ups, err := h.RideStore.ListConditionUpdates(r.Context(), rides[0].ID); err == nil {
-		rides[0].ConditionUpdates = ups
+	rideDoc, err := h.RideStore.GetCurrentRide(r.Context(), *att.AssignedDriverID, "driver")
+	if err != nil {
+		logger.Log.Error().Err(err).Str("attendant_id", attendantIDStr).Str("driver_id", *att.AssignedDriverID).Msg("Failed to fetch attendant current ride")
+		response.Error(w, "Failed to fetch current ride", http.StatusInternalServerError)
+		return
+	}
+	if rideDoc == nil || rideDoc.DriverID == nil || *rideDoc.DriverID != *att.AssignedDriverID {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{"found": false})
+		return
+	}
+	if ups, err := h.RideStore.ListConditionUpdates(r.Context(), rideDoc.ID); err == nil {
+		rideDoc.ConditionUpdates = ups
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"found": true, "ride": rides[0]})
+	json.NewEncoder(w).Encode(map[string]interface{}{"found": true, "ride": rideDoc})
 }
 
 // HandleAcknowledgeRide records the desk's triage acknowledgement for one of

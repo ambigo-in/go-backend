@@ -11,17 +11,14 @@ import (
 	"sync"
 	"time"
 
-	"ambigo-backend/api/middleware"
 	"ambigo-backend/api/response"
 	"ambigo-backend/internal/admin"
 	"ambigo-backend/internal/hospital"
 	"ambigo-backend/internal/location"
 	"ambigo-backend/internal/logger"
-	"ambigo-backend/internal/telephony"
 )
 
 type SharedHandler struct {
-	Cloudshope    *telephony.CloudshopeService
 	CounterStore  *admin.CounterStore
 	AdminStore    *admin.Store
 	HospitalStore *admin.HospitalStore
@@ -40,9 +37,8 @@ type SharedHandler struct {
 	citySyncUpdated time.Time
 }
 
-func NewSharedHandler(cs *telephony.CloudshopeService, cStore *admin.CounterStore, aStore *admin.Store, hStore *admin.HospitalStore, seeder *hospital.Seeder) *SharedHandler {
+func NewSharedHandler(cStore *admin.CounterStore, aStore *admin.Store, hStore *admin.HospitalStore, seeder *hospital.Seeder) *SharedHandler {
 	return &SharedHandler{
-		Cloudshope:    cs,
 		CounterStore:  cStore,
 		AdminStore:    aStore,
 		HospitalStore: hStore,
@@ -68,37 +64,6 @@ func (h *SharedHandler) HandleGetAppConfig(w http.ResponseWriter, r *http.Reques
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"withdrawal_fee":   h.WithdrawalFee,
 		"offer_expires_in": h.OfferTTL,
-	})
-}
-
-func (h *SharedHandler) HandleCallMask(w http.ResponseWriter, r *http.Request) {
-	_, ok := r.Context().Value(middleware.UserIDKey).(string)
-	if !ok {
-		response.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var req struct {
-		FromNumber string `json:"from_number" validate:"required"`
-		ToNumber   string `json:"to_number" validate:"required"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		response.Error(w, "Invalid payload", http.StatusBadRequest)
-		return
-	}
-	if !response.Validate(w, &req) {
-		return
-	}
-
-	maskedNumber, err := h.Cloudshope.InitiateCallMasking(req.FromNumber, req.ToNumber)
-	if err != nil {
-		response.Error(w, "Error placing the call, please try again!", http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"detail": maskedNumber,
 	})
 }
 

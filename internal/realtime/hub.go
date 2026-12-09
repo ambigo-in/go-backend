@@ -38,6 +38,7 @@ type HubConfig struct {
 	JWTSecret       string
 	JWTOpts         []jwt.ParserOption
 	ExpectedAPIKey  string
+	IsTokenRevoked  func(userID string, issuedAt time.Time) bool
 	RideStore       RideAccessChecker
 	AttendantLookup AttendantLookup
 	LocStore        *location.MemoryStore
@@ -213,6 +214,14 @@ func (h *Hub) registerHandlers() {
 			return centrifuge.ConnectReply{}, centrifuge.DisconnectInvalidToken
 		}
 
+		var issuedAt time.Time
+		if claims.IssuedAt != nil {
+			issuedAt = claims.IssuedAt.Time
+		}
+		if h.cfg.IsTokenRevoked != nil && h.cfg.IsTokenRevoked(claims.ID, issuedAt) {
+			return centrifuge.ConnectReply{}, centrifuge.DisconnectInvalidToken
+		}
+
 		sessionID := extractSessionID(e, meta)
 		if h.isSessionSuperseded(claims.Role, claims.ID, sessionID) {
 			return centrifuge.ConnectReply{}, centrifuge.Disconnect{
@@ -317,6 +326,14 @@ func (h *Hub) registerHandlers() {
 				return
 			}
 			if claims.ID != info.ID {
+				cb(centrifuge.RefreshReply{}, centrifuge.DisconnectInvalidToken)
+				return
+			}
+			var issuedAt time.Time
+			if claims.IssuedAt != nil {
+				issuedAt = claims.IssuedAt.Time
+			}
+			if h.cfg.IsTokenRevoked != nil && h.cfg.IsTokenRevoked(claims.ID, issuedAt) {
 				cb(centrifuge.RefreshReply{}, centrifuge.DisconnectInvalidToken)
 				return
 			}

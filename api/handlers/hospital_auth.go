@@ -144,6 +144,15 @@ func (h *HospitalAuthHandler) HandleHospitalMDSignup(w http.ResponseWriter, r *h
 		response.Error(w, "Name, address and city are required", http.StatusBadRequest)
 		return
 	}
+	locked, err := h.AuthStore.IsOTPLocked(r.Context(), req.MDNumber)
+	if err != nil {
+		response.Error(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	if locked {
+		response.Error(w, "Too many attempts. Try again later.", http.StatusTooManyRequests)
+		return
+	}
 	// Verify OTP on MD number
 	ok, err := h.AuthStore.VerifyOTP(r.Context(), req.MDNumber, req.OTP)
 	if err != nil || !ok {

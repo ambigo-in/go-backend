@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"ambigo-backend/api/response"
+	"ambigo-backend/internal/logger"
 	"ambigo-backend/internal/pricing"
 )
 
@@ -21,7 +22,8 @@ func (h *RegionHandler) HandleListRegions(w http.ResponseWriter, r *http.Request
 	if r.URL.Query().Get("include_cells") == "true" {
 		list, err := h.Regions.ListRegions(r.Context())
 		if err != nil {
-			response.Error(w, err.Error(), http.StatusInternalServerError)
+			logger.Log.Error().Err(err).Msg("Failed to list regions")
+			response.Error(w, "Failed to list regions", http.StatusInternalServerError)
 			return
 		}
 		response.Success(w, http.StatusOK, map[string]interface{}{"regions": list})
@@ -29,7 +31,8 @@ func (h *RegionHandler) HandleListRegions(w http.ResponseWriter, r *http.Request
 	}
 	list, err := h.Regions.ListRegionSummaries(r.Context())
 	if err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Msg("Failed to list region summaries")
+		response.Error(w, "Failed to list regions", http.StatusInternalServerError)
 		return
 	}
 	response.Success(w, http.StatusOK, map[string]interface{}{"regions": list})
@@ -47,7 +50,8 @@ func (h *RegionHandler) HandleSearchRegions(w http.ResponseWriter, r *http.Reque
 	}
 	places, err := h.Regions.SearchRegions(r.Context(), req.Query)
 	if err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Msg("Failed to search regions")
+		response.Error(w, "Failed to search regions", http.StatusInternalServerError)
 		return
 	}
 	response.Success(w, http.StatusOK, map[string]interface{}{"places": places})
@@ -80,12 +84,14 @@ func (h *RegionHandler) HandleFetchRegionFromOSM(w http.ResponseWriter, r *http.
 	}
 	cells, err := pricing.FillCellsForCircle(req.Lat, req.Lng, req.RadiusM)
 	if err != nil {
-		response.Error(w, "Could not build circle: "+err.Error(), http.StatusBadGateway)
+		logger.Log.Error().Err(err).Msg("Could not build region circle")
+		response.Error(w, "Could not build circle", http.StatusBadGateway)
 		return
 	}
 	region, err := h.Regions.CreateRegionFull(r.Context(), req.Name, "", 0, "", nil, cells, pricing.RegionCellRes, "circle", nil, "circle")
 	if err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("region_name", req.Name).Msg("Failed to create circle region")
+		response.Error(w, "Failed to create region", http.StatusInternalServerError)
 		return
 	}
 	response.Success(w, http.StatusCreated, map[string]interface{}{"region": region, "cells": len(cells), "res": pricing.RegionCellRes, "matched": "circle"})
@@ -119,12 +125,14 @@ func (h *RegionHandler) HandleRefreshRegion(w http.ResponseWriter, r *http.Reque
 	}
 	cells, res, err := pricing.FillCellsForGeometryRes(rows)
 	if err != nil || len(cells) == 0 {
-		response.Error(w, "Could not build H3 cover: "+err.Error(), http.StatusBadGateway)
+		logger.Log.Error().Err(err).Str("region_id", req.ID).Msg("Could not build H3 cover")
+		response.Error(w, "Could not build H3 cover", http.StatusBadGateway)
 		return
 	}
 	updated, err := h.Regions.RefreshRegionCells(r.Context(), req.ID, cells, res, rows)
 	if err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("region_id", req.ID).Msg("Failed to refresh region cells")
+		response.Error(w, "Failed to refresh region", http.StatusInternalServerError)
 		return
 	}
 	response.Success(w, http.StatusOK, map[string]interface{}{"region": updated, "cells": len(cells), "res": res, "matched": updated.DisplayName})
@@ -137,7 +145,8 @@ func (h *RegionHandler) HandleDeleteRegion(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := h.Regions.DeleteRegion(r.Context(), id); err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("region_id", id).Msg("Failed to delete region")
+		response.Error(w, "Failed to delete region", http.StatusInternalServerError)
 		return
 	}
 	response.Success(w, http.StatusOK, map[string]string{"detail": "deleted"})
@@ -157,7 +166,8 @@ func (h *RegionHandler) HandleUpsertRegionPrice(w http.ResponseWriter, r *http.R
 		return
 	}
 	if err := h.Regions.UpsertRegionPrice(r.Context(), &p); err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("region_id", p.RegionID).Str("amb_type_id", p.AmbTypeID).Msg("Failed to upsert region price")
+		response.Error(w, "Failed to save region price", http.StatusInternalServerError)
 		return
 	}
 	response.Success(w, http.StatusOK, map[string]string{"detail": "saved"})
@@ -172,7 +182,8 @@ func (h *RegionHandler) HandleGetRegionPrice(w http.ResponseWriter, r *http.Requ
 	}
 	p, err := h.Regions.GetRegionPrice(r.Context(), regionID, ambTypeID)
 	if err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("region_id", regionID).Str("amb_type_id", ambTypeID).Msg("Failed to get region price")
+		response.Error(w, "Failed to get region price", http.StatusInternalServerError)
 		return
 	}
 	if p == nil {
@@ -199,7 +210,8 @@ func (h *RegionHandler) HandleGetRegionPricesAll(w http.ResponseWriter, r *http.
 	}
 	direct, err := h.Regions.ListRegionPrices(r.Context(), regionID)
 	if err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Str("region_id", regionID).Msg("Failed to list region prices")
+		response.Error(w, "Failed to list region prices", http.StatusInternalServerError)
 		return
 	}
 	out := make(map[string]interface{}, len(direct))
@@ -257,7 +269,8 @@ func (h *RegionHandler) HandleUpsertSurchargeSettings(w http.ResponseWriter, r *
 	}
 	out, err := h.Settings.Upsert(r.Context(), req.EmergencyPct, req.NightPct)
 	if err != nil {
-		response.Error(w, err.Error(), http.StatusInternalServerError)
+		logger.Log.Error().Err(err).Msg("Failed to save surcharge settings")
+		response.Error(w, "Failed to save surcharge settings", http.StatusInternalServerError)
 		return
 	}
 	response.Success(w, http.StatusOK, out)

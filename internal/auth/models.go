@@ -16,8 +16,8 @@ type User struct {
 	ReferralCode   string        `db:"referral_code" json:"referral_code"`
 	MyReferralCode string        `db:"my_referral_code" json:"my_referral_code,omitempty"`
 	Location       *GeoJSONPoint `db:"location" json:"location,omitempty"`
-	FCMToken       *string       `db:"fcm_token" json:"fcm_token,omitempty"`
-	JWTToken       *string       `db:"jwt_token" json:"jwt_token,omitempty"`
+	FCMToken       *string       `db:"fcm_token" json:"-"`
+	JWTToken       *string       `db:"jwt_token" json:"-"`
 	CreatedAt      time.Time     `db:"created_at" json:"created_at"`
 }
 
@@ -55,8 +55,8 @@ type Driver struct {
 	ReferralCode       string         `db:"referral_code" json:"referral_code"`
 	MyReferralCode     string         `db:"my_referral_code" json:"my_referral_code,omitempty"`
 	Location           *GeoJSONPoint  `db:"location" json:"location,omitempty"`
-	FCMToken           *string        `db:"fcm_token" json:"fcm_token,omitempty"`
-	JWTToken           *string        `db:"jwt_token" json:"jwt_token,omitempty"`
+	FCMToken           *string        `db:"fcm_token" json:"-"`
+	JWTToken           *string        `db:"jwt_token" json:"-"`
 	LastLocationUpdate *time.Time     `db:"last_location_update" json:"last_location_update,omitempty"`
 	Details            *DriverDetails `db:"details" json:"details,omitempty"`
 	// MDAmbulanceID is the effective MD ambulance (resolved live by mobile).
@@ -76,8 +76,8 @@ type UnverifiedDriver struct {
 	VehicleType   string        `db:"vehicle_type" json:"vehicle_type"`
 	UnderProgress bool          `db:"under_progress" json:"under_progress"`
 	ErrorMessage  *string       `db:"error_message" json:"error_message,omitempty"`
-	FCMToken      *string       `db:"fcm_token" json:"fcm_token,omitempty"`
-	JWTToken      *string       `db:"jwt_token" json:"jwt_token,omitempty"`
+	FCMToken      *string       `db:"fcm_token" json:"-"`
+	JWTToken      *string       `db:"jwt_token" json:"-"`
 	Location      *GeoJSONPoint `db:"location" json:"location,omitempty"`
 }
 
@@ -143,8 +143,8 @@ type HospitalMD struct {
 	Username          *string    `db:"username" json:"username,omitempty"`
 	PasswordHash      *string    `db:"password_hash" json:"-"`
 	Status            string     `db:"status" json:"status"`
-	JWTToken          *string    `db:"jwt_token" json:"jwt_token,omitempty"`
-	FCMToken          *string    `db:"fcm_token" json:"fcm_token,omitempty"`
+	JWTToken          *string    `db:"jwt_token" json:"-"`
+	FCMToken          *string    `db:"fcm_token" json:"-"`
 	CreatedAt         time.Time  `db:"created_at" json:"created_at"`
 }
 
@@ -162,7 +162,7 @@ type HospitalReceptionist struct {
 	MustChangePassword bool      `db:"must_change_password" json:"must_change_password"`
 	InvitedAt          time.Time `db:"invited_at" json:"invited_at"`
 	CreatedAt          time.Time `db:"created_at" json:"created_at"`
-	JWTToken           *string   `db:"jwt_token" json:"jwt_token,omitempty"`
+	JWTToken           *string   `db:"jwt_token" json:"-"`
 	Role               string    `db:"role" json:"role"`
 	RoleID             *string   `db:"role_id" json:"role_id,omitempty"`
 }
@@ -183,8 +183,8 @@ type AmbulanceAttendant struct {
 	Name             string    `db:"name" json:"name"`
 	Mobile           string    `db:"mobile" json:"mobile"`
 	AssignedDriverID *string   `db:"assigned_driver_id" json:"assigned_driver_id,omitempty"`
-	JWTToken         *string   `db:"jwt_token" json:"jwt_token,omitempty"`
-	FCMToken         *string   `db:"fcm_token" json:"fcm_token,omitempty"`
+	JWTToken         *string   `db:"jwt_token" json:"-"`
+	FCMToken         *string   `db:"fcm_token" json:"-"`
 	Active           bool      `db:"active" json:"active"`
 	CreatedAt        time.Time `db:"created_at" json:"created_at"`
 }

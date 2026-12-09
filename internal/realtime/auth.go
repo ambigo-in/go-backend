@@ -109,6 +109,10 @@ func isSingleSessionRole(role string) bool {
 	return role == "driver" || role == "unvrf_driver" || role == "user" || role == "attendant"
 }
 
+func isHospitalRole(role string) bool {
+	return role == "hospital_md" || role == "hospital_receptionist" || role == "hospital_staff"
+}
+
 func authorizeChannel(
 	ctx context.Context,
 	info clientInfo,
@@ -148,7 +152,7 @@ func authorizeChannel(
 		if rideID == "" {
 			return centrifuge.ErrorPermissionDenied
 		}
-		if info.Role == "admin" || info.Role == "hospital_staff" {
+		if info.Role == "admin" {
 			return nil
 		}
 		if rideStore == nil {
@@ -157,6 +161,9 @@ func authorizeChannel(
 		r, err := rideStore.GetRideByID(ctx, rideID)
 		if err != nil || r == nil {
 			return centrifuge.ErrorPermissionDenied
+		}
+		if isHospitalRole(info.Role) && info.HospitalID != "" && r.HospitalID != nil && *r.HospitalID == info.HospitalID {
+			return nil
 		}
 		if info.Role == "user" && r.UserID == info.ID {
 			return nil

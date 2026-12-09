@@ -4,22 +4,27 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
+	"ambigo-backend/api/middleware"
 	"ambigo-backend/api/response"
 	"ambigo-backend/internal/auth"
 	"ambigo-backend/internal/logger"
 	"ambigo-backend/internal/storage"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 type MediaHandler struct {
 	StorageSvc *storage.StorageService
 	JWTSecret  string
+	JWTOpts    []jwt.ParserOption
 }
 
-func NewMediaHandler(storageSvc *storage.StorageService, jwtSecret string) *MediaHandler {
+func NewMediaHandler(storageSvc *storage.StorageService, jwtSecret string, jwtOpts ...jwt.ParserOption) *MediaHandler {
 	return &MediaHandler{
 		StorageSvc: storageSvc,
 		JWTSecret:  jwtSecret,
+		JWTOpts:    jwtOpts,
 	}
 }
 
@@ -56,9 +61,17 @@ func (h *MediaHandler) HandleViewMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, err := auth.ValidateToken(tokenString, h.JWTSecret)
+	claims, err := auth.ValidateToken(tokenString, h.JWTSecret, h.JWTOpts...)
 	if err != nil {
 		response.Error(w, "Invalid or expired token", http.StatusUnauthorized)
+		return
+	}
+	var issuedAt time.Time
+	if claims.IssuedAt != nil {
+		issuedAt = claims.IssuedAt.Time
+	}
+	if middleware.IsUserTokenRevoked(claims.ID, issuedAt) {
+		response.Error(w, "Account has been deleted", http.StatusUnauthorized)
 		return
 	}
 

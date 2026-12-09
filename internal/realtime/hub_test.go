@@ -109,13 +109,15 @@ func TestAuthorizeChannel(t *testing.T) {
 	usrID := "usr-1"
 	attID := "att-1"
 	rideID := "ride-1"
+	hospID := "hosp-1"
 
 	rides := &mockRideChecker{
 		rides: map[string]*ride.Ride{
 			rideID: {
-				ID:       rideID,
-				UserID:   usrID,
-				DriverID: &drvID,
+				ID:         rideID,
+				UserID:     usrID,
+				DriverID:   &drvID,
+				HospitalID: &hospID,
 			},
 		},
 	}
@@ -146,7 +148,11 @@ func TestAuthorizeChannel(t *testing.T) {
 		{"other driver denied ride", clientInfo{ID: otherDrv, Role: "driver"}, "ride:" + rideID, true},
 		{"admin watches safety", clientInfo{ID: "adm-1", Role: "admin"}, "admin:safety", false},
 		{"driver denied admin safety", clientInfo{ID: drvID, Role: "driver"}, "admin:safety", true},
-		{"hospital staff watches ride", clientInfo{ID: "hosp-1", Role: "hospital_staff"}, "ride:" + rideID, false},
+		{"hospital staff watches own hospital ride", clientInfo{ID: "hosp-user-1", Role: "hospital_staff", HospitalID: hospID}, "ride:" + rideID, false},
+		{"hospital md watches own hospital ride", clientInfo{ID: "md-1", Role: "hospital_md", HospitalID: hospID}, "ride:" + rideID, false},
+		{"hospital receptionist watches own hospital ride", clientInfo{ID: "rec-1", Role: "hospital_receptionist", HospitalID: hospID}, "ride:" + rideID, false},
+		{"hospital md denied other hospital ride", clientInfo{ID: "md-2", Role: "hospital_md", HospitalID: "hosp-other"}, "ride:" + rideID, true},
+		{"hospital staff denied without hospital_id", clientInfo{ID: "hosp-user-2", Role: "hospital_staff", HospitalID: ""}, "ride:" + rideID, true},
 	}
 
 	for _, tc := range cases {
@@ -491,3 +497,39 @@ func TestHub_AdminMultiTabAndEventBusChannels(t *testing.T) {
 		t.Fatalf("expected APPROVAL_QUEUE_UPDATED on admin:approvals, got %+v", push2)
 	}
 }
+
+func TestHub_RevokedTokenRejected(t *testing.T) {
+	hub, err := NewHub(HubConfig{
+		JWTSecret:      testSecret,
+		ExpectedAPIKey: testAPIKey,
+		IsTokenRevoked: func(userID string, _ time.Time) bool {
+			return userID == "revoked-user"
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHub: %v", err)
+	}
+	defer func() { _ = hub.Shutdown(context.Background()) }()
+
+	pl := newPipeListener()
+	defer func() { _ = pl.Close() }()
+	srv := &http.Server{Handler: hub.WebsocketHandler()}
+	go func() { _ = srv.Serve(pl) }()
+	defer func() { _ = srv.Close() }()
+
+	tok := mintTestJWT(t, "revoked-user", "user", time.Now().Add(10*time.Minute))
+	d := websocket.Dialer{NetDialContext: pl.dialContext}
+	hdr := http.Header{"X-API-Key": []string{testAPIKey}}
+	conn, _, err := d.Dial("ws://pipe/connection/websocket", hdr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_ = conn.WriteJSON(map[string]any{
+		"id":      1,
+		"connect": map[string]any{"token": tok},
+	})
+	expectDisconnectClose(t, conn, 3500)
+}
+

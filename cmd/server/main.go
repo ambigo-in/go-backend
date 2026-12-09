@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -39,12 +40,12 @@ import (
 	"ambigo-backend/internal/safety"
 	"ambigo-backend/internal/storage"
 	"ambigo-backend/internal/realtime"
-	"ambigo-backend/internal/telephony"
 	"ambigo-backend/internal/translation"
 	"ambigo-backend/internal/websocket"
 	migrations "ambigo-backend/migrations"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/joho/godotenv"
 	"github.com/pressly/goose/v3"
@@ -195,7 +196,6 @@ func main() {
 	translation.TranslateAPIURL = appConfig.GoogleTranslateAPIURL
 
 	rzpService := payment.NewRazorpayService(appConfig.RazorpayKeyID, appConfig.RazorpayKeySecret)
-	cloudshopeService := telephony.NewCloudshopeService(appConfig.CloudshopeToken, appConfig.CloudshopeNumber, appConfig.CloudshopeAPIBaseURL, appConfig.SMSCC)
 	zwitchService := payment.NewZwitchService(appConfig.ZwitchKey, appConfig.ZwitchSecret, appConfig.ZwitchVerificationKey, appConfig.ZwitchVerificationSecret, appConfig.ZwitchAccountID, appConfig.ZwitchVerificationAccountID, appConfig.ZwitchAPIBaseURL, appConfig.ZwitchProxyURL)
 
 	// Initialize Handlers
@@ -215,6 +215,14 @@ func main() {
 		logger.Log.Warn().Err(err).Msg("GCS Storage Service failed to initialize; falling back to DB storage")
 	}
 
+	var jwtOpts []jwt.ParserOption
+	if appConfig.JWTAudience != "" {
+		jwtOpts = append(jwtOpts, jwt.WithAudience(appConfig.JWTAudience))
+	}
+	if appConfig.JWTIssuer != "" {
+		jwtOpts = append(jwtOpts, jwt.WithIssuer(appConfig.JWTIssuer))
+	}
+
 	authHandler := handlers.NewAuthHandler(authStore, eventBus, appConfig.JWTSecret, smsCfg, appConfig.AllowStaleRefreshChain, referralService)
 	authHandler.SetMDStore(adminStore)
 	authHandler.SetReviewOTP(appConfig.ReviewOTPNumbers, appConfig.ReviewOTPCode)
@@ -224,7 +232,7 @@ func main() {
 	profileHandler := handlers.NewProfileHandler(authStore)
 	profileHandler.SetAdminStore(adminStore)
 	verificationHandler := handlers.NewVerificationHandler(authStore, storageService)
-	mediaHandler := handlers.NewMediaHandler(storageService, appConfig.JWTSecret)
+	mediaHandler := handlers.NewMediaHandler(storageService, appConfig.JWTSecret, jwtOpts...)
 	paymentHandler := handlers.NewPaymentHandler(paymentStore, eventBus, rzpService, walletStore, appConfig.RazorpayWebhookSecret)
 	resendMailer := mailer.NewResendMailer(appConfig)
 	adminHandler := handlers.NewAdminHandler(adminStore, authStore, eventBus, hospitalStore, hospitalCityStore, pendingHospitalStore, counterStore, rideStore, appConfig.JWTSecret, smsCfg, resendMailer)
@@ -251,7 +259,7 @@ func main() {
 	driverAttendantHandler := handlers.NewDriverAttendantHandler(authStore)
 	hospitalDashboardHandler := handlers.NewHospitalDashboardHandler(rideStore, hospitalStore, adminStore, authStore, wsManager, eventBus)
 	offerHandler := handlers.NewOfferHandler(offerStore, eventBus)
-	sharedHandler := handlers.NewSharedHandler(cloudshopeService, counterStore, adminStore, hospitalStore, hospitalSeeder)
+	sharedHandler := handlers.NewSharedHandler(counterStore, adminStore, hospitalStore, hospitalSeeder)
 	sharedHandler.SetAppConfig(appConfig.WithdrawalFee, appConfig.DispatchOfferTimeoutSec)
 	walletHandler := handlers.NewWalletHandler(authStore, eventBus, walletStore, zwitchService)
 	walletHandler.SetWithdrawalFee(appConfig.WithdrawalFee)
@@ -302,13 +310,6 @@ func main() {
 	}
 
 	// Middlewares
-	var jwtOpts []jwt.ParserOption
-	if appConfig.JWTAudience != "" {
-		jwtOpts = append(jwtOpts, jwt.WithAudience(appConfig.JWTAudience))
-	}
-	if appConfig.JWTIssuer != "" {
-		jwtOpts = append(jwtOpts, jwt.WithIssuer(appConfig.JWTIssuer))
-	}
 	jwtAuth := middleware.JWTAuth(appConfig.JWTSecret, jwtOpts...)
 	requireUser := func(next http.HandlerFunc) http.Handler { return jwtAuth(middleware.RequireRole("user", next)) }
 	requireDriver := func(next http.HandlerFunc) http.Handler { return jwtAuth(middleware.RequireRole("driver", next)) }
@@ -325,8 +326,8 @@ func main() {
 		return jwtAuth(middleware.RequireAnyRole([]string{"user", "attendant"}, next))
 	}
 	requireAttendant := func(next http.HandlerFunc) http.Handler { return jwtAuth(middleware.RequireRole("attendant", next)) }
-	// A6: Admin sub-role enforcement (backward compat — empty role = full access)
-	adminAllowedRoles := []string{"super_admin", "admin", ""}
+	// A6: Admin sub-role enforcement
+	adminAllowedRoles := []string{"super_admin", "admin"}
 	requireAdminRole := func(allowedRoles []string, next http.HandlerFunc) http.Handler {
 		return jwtAuth(middleware.RequireRole("admin", middleware.RequireAdminPermission(allowedRoles, next)))
 	}
@@ -336,6 +337,7 @@ func main() {
 		JWTSecret:       appConfig.JWTSecret,
 		JWTOpts:         jwtOpts,
 		ExpectedAPIKey:  appConfig.APIKey,
+		IsTokenRevoked:  middleware.IsUserTokenRevoked,
 		RideStore:       rideStore,
 		AttendantLookup: authStore,
 		LocStore:        locationStore,
@@ -428,44 +430,8 @@ func main() {
 		}()
 	}
 
-	// Basic Health Check (no API key needed)
-	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		defer cancel()
-
-		postgresOK := "ok"
-		if err := pool.Ping(ctx); err != nil {
-			postgresOK = "unreachable"
-		}
-		stat := pool.Stat()
-		googleOK := "ok"
-		if appConfig.GoogleMapsAPIKey == "" {
-			googleOK = "not_configured"
-		}
-
-		status := http.StatusOK
-		overall := "ok"
-		if postgresOK != "ok" {
-			overall = "degraded"
-			status = http.StatusServiceUnavailable
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status":  overall,
-			"version": "v2-pg",
-			"checks": map[string]interface{}{
-				"postgres":                postgresOK,
-				"googleap":                googleOK,
-				"pool_total_conns":        stat.TotalConns(),
-				"pool_acquired_conns":     stat.AcquiredConns(),
-				"pool_idle_conns":         stat.IdleConns(),
-				"pool_max_conns":          stat.MaxConns(),
-				"pool_constructing_conns": fmt.Sprintf("%d", stat.ConstructingConns()),
-			},
-		})
-	})
+	// Basic Health Check (no API key needed; DB ping coalesced + cached for 3s)
+	mux.HandleFunc("GET /api/v1/health", newHealthHandler(pool.Ping, pool.Stat, appConfig.GoogleMapsAPIKey != ""))
 
 	// WebSocket Endpoints: legacy /ws for portals + Centrifuge /connection/websocket for mobile apps
 	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
@@ -474,7 +440,6 @@ func main() {
 	mux.Handle("GET /connection/websocket", realtimeHub.WebsocketHandler())
 
 	// Shared Endpoints
-	mux.Handle("POST /api/v2/shared/call/mask", jwtAuth(http.HandlerFunc(sharedHandler.HandleCallMask)))
 	mux.Handle("POST /api/v2/shared/updates/ambulance_types/check", http.HandlerFunc(sharedHandler.HandleCheckAmbulanceUpdates))
 	mux.Handle("POST /api/v2/shared/ambulance/types/list", http.HandlerFunc(sharedHandler.HandleListAmbulanceTypes)) // Note: V1 POST without Auth for lists? Actually V1 doesn't have auth for /list.
 	mux.Handle("POST /api/v2/shared/config", http.HandlerFunc(sharedHandler.HandleGetAppConfig))
@@ -551,7 +516,6 @@ func main() {
 	// Verification & Media Endpoints (Protected)
 	mux.Handle("POST /api/v2/driver/verification/check", jwtAuth(http.HandlerFunc(verificationHandler.HandleCheckVerification)))
 	mux.Handle("POST /api/v2/driver/verification/update", requireUnvrfDriver(verificationHandler.HandleUpdateVerification))
-	mux.HandleFunc("/api/v2/admin/migrate-images-to-gcs", verificationHandler.HandleMigrateImagesToGCS)
 	mux.HandleFunc("GET /api/v2/media/view", mediaHandler.HandleViewMedia)
 
 	// Admin Endpoints (Protected)
@@ -750,19 +714,17 @@ func main() {
 		}
 	}()
 
-	// Apply API key auth + global rate limiter to all routes except /metrics, /health, /ws, and /connection/websocket
-	protected := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		if path == "/metrics" || path == "/api/v1/health" || path == "/ws" || path == "/connection/websocket" || path == "/api/v2/payment/webhook/razorpay" || path == "/api/v2/payout/webhook/zwitch" || path == "/payment/driver/complete-pending-transaction" || path == "/payment/driver/verify-account-details" {
-			mux.ServeHTTP(w, r)
-			return
-		}
-		middleware.RateLimitMiddleware(globalRateLimiter, apiKeyAuth(mux)).ServeHTTP(w, r)
-	})
+	// Apply global rate limiter to all routes, and API key auth to all except
+	// /metrics, /health, /ws, /connection/websocket, and provider-signed webhooks.
+	protected := middleware.RateLimitMiddleware(globalRateLimiter, newOuterGate(mux, apiKeyAuth))
+	originGate := middleware.OriginSecret(appConfig.OriginSecret, appConfig.EnforceOriginSecret)
+	if appConfig.OriginSecret != "" || appConfig.EnforceOriginSecret {
+		log.Info().Bool("enforce", appConfig.EnforceOriginSecret).Msg("Origin secret middleware active")
+	}
 	// sql is used via stdlib.OpenDBFromPool for goose
 	server := &http.Server{
 		Addr:              ":" + appConfig.Port,
-		Handler:           middleware.CORS(middleware.RequestID(middleware.Metrics(middleware.BodyLimit(protected)))),
+		Handler:           middleware.RequestID(middleware.Metrics(originGate(middleware.CORS(middleware.BodyLimit(protected))))),
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -798,4 +760,110 @@ func main() {
 	pool.Close()
 
 	log.Info().Msg("Server exited cleanly")
+}
+
+const healthPingCacheTTL = 3 * time.Second
+
+func newOuterGate(mux http.Handler, apiKeyAuth func(http.Handler) http.Handler) http.Handler {
+	apiGuarded := apiKeyAuth(mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics", "/api/v1/health", "/ws", "/connection/websocket",
+			"/api/v2/payment/webhook/razorpay",
+			"/api/v2/payout/webhook/zwitch",
+			"/payment/driver/complete-pending-transaction",
+			"/payment/driver/verify-account-details":
+			mux.ServeHTTP(w, r)
+		default:
+			apiGuarded.ServeHTTP(w, r)
+		}
+	})
+}
+
+func newHealthHandler(
+	pingFn func(context.Context) error,
+	statFn func() *pgxpool.Stat,
+	googleConfigured bool,
+) http.HandlerFunc {
+	var (
+		mu       sync.Mutex
+		cachedAt time.Time
+		cachedOK bool
+		inflight chan struct{}
+	)
+
+	checkPostgres := func(reqCtx context.Context) bool {
+		for {
+			mu.Lock()
+			if !cachedAt.IsZero() && time.Since(cachedAt) < healthPingCacheTTL {
+				ok := cachedOK
+				mu.Unlock()
+				return ok
+			}
+			if inflight != nil {
+				wait := inflight
+				mu.Unlock()
+				select {
+				case <-wait:
+					continue
+				case <-reqCtx.Done():
+					return false
+				}
+			}
+			done := make(chan struct{})
+			inflight = done
+			mu.Unlock()
+
+			pingCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ok := pingFn(pingCtx) == nil
+			cancel()
+
+			mu.Lock()
+			cachedOK = ok
+			cachedAt = time.Now()
+			inflight = nil
+			close(done)
+			mu.Unlock()
+			return ok
+		}
+	}
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		postgresOK := "ok"
+		if !checkPostgres(r.Context()) {
+			postgresOK = "unreachable"
+		}
+		googleOK := "ok"
+		if !googleConfigured {
+			googleOK = "not_configured"
+		}
+
+		status := http.StatusOK
+		overall := "ok"
+		if postgresOK != "ok" {
+			overall = "degraded"
+			status = http.StatusServiceUnavailable
+		}
+
+		checks := map[string]interface{}{
+			"postgres": postgresOK,
+			"googleap": googleOK,
+		}
+		if statFn != nil {
+			stat := statFn()
+			checks["pool_total_conns"] = stat.TotalConns()
+			checks["pool_acquired_conns"] = stat.AcquiredConns()
+			checks["pool_idle_conns"] = stat.IdleConns()
+			checks["pool_max_conns"] = stat.MaxConns()
+			checks["pool_constructing_conns"] = fmt.Sprintf("%d", stat.ConstructingConns())
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  overall,
+			"version": "v2-pg",
+			"checks":  checks,
+		})
+	}
 }

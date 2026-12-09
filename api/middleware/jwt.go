@@ -129,28 +129,24 @@ func JWTAuth(secret string, jwtOpts ...jwt.ParserOption) func(http.Handler) http
 }
 
 // RequireAdminPermission is a middleware that checks the admin's stored DB role.
-// If adminRole is empty (backward compat with existing tokens), all admins are allowed.
-// Otherwise, the admin's stored role must be in the allowedRoles list.
+// The admin's stored role must be non-empty and in the allowedRoles list.
 func RequireAdminPermission(allowedRoles []string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		adminRole, ok := r.Context().Value(AdminRoleKey).(string)
-		if !ok {
+		if !ok || adminRole == "" {
 			response.Error(w, "Forbidden: admin role not found", http.StatusForbidden)
 			return
 		}
-		// Backward compat: empty role = full access (existing tokens)
-		if adminRole != "" {
-			allowed := false
-			for _, ar := range allowedRoles {
-				if ar == adminRole {
-					allowed = true
-					break
-				}
+		allowed := false
+		for _, ar := range allowedRoles {
+			if ar != "" && ar == adminRole {
+				allowed = true
+				break
 			}
-			if !allowed {
-				response.Error(w, "Forbidden: insufficient admin permissions", http.StatusForbidden)
-				return
-			}
+		}
+		if !allowed {
+			response.Error(w, "Forbidden: insufficient admin permissions", http.StatusForbidden)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

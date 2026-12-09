@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -307,9 +308,9 @@ func (s *Store) GenerateAndStoreOTP(ctx context.Context, mobile string) (string,
 }
 
 func (s *Store) VerifyOTP(ctx context.Context, mobile string, providedOTP string) (bool, error) {
-	var otp string
+	var id, otp string
 	var createdAt time.Time
-	err := s.pool.QueryRow(ctx, `SELECT otp, created_at FROM auth_otp WHERE number=$1 ORDER BY created_at DESC LIMIT 1`, mobile).Scan(&otp, &createdAt)
+	err := s.pool.QueryRow(ctx, `SELECT id::text, otp, created_at FROM auth_otp WHERE number=$1 ORDER BY created_at DESC LIMIT 1`, mobile).Scan(&id, &otp, &createdAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
@@ -319,7 +320,18 @@ func (s *Store) VerifyOTP(ctx context.Context, mobile string, providedOTP string
 	if time.Since(createdAt) > otpExpiry {
 		return false, nil
 	}
-	return otp == providedOTP, nil
+	if subtle.ConstantTimeCompare([]byte(otp), []byte(providedOTP)) != 1 {
+		return false, nil
+	}
+	// Consume OTP atomically so a code cannot be replayed within the 5m window.
+	tag, err := s.pool.Exec(ctx, `DELETE FROM auth_otp WHERE id=$1::uuid`, id)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	return true, nil
 }
 
 // ---- OTP Account Lockout (V13) ----
@@ -1037,8 +1049,17 @@ func (s *Store) ApproveDriver(ctx context.Context, driver *Driver) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	fcmToken := driver.FCMToken
+	if fcmToken == nil || *fcmToken == "" {
+		var unvrfFCM *string
+		if err := tx.QueryRow(ctx, `SELECT fcm_token FROM unverified_drivers WHERE id=$1::uuid`, driver.ID).Scan(&unvrfFCM); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		} else if unvrfFCM != nil && *unvrfFCM != "" {
+			fcmToken = unvrfFCM
+		}
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO drivers (id, name, mobile, photo, vehicle_type, vehicle_registration, wallet_details, wallet_balance, wallet_verified, wallet_verified_at, referral_code, my_referral_code, location, fcm_token, jwt_token, last_location_update, details) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17::jsonb)`,
-		driver.ID, driver.Name, driver.Mobile, driver.Photo, driver.VehicleType, driver.VehicleReg, walletDetailsData, driver.WalletBalance, driver.WalletVerified, driver.WalletVerifiedAt, driver.ReferralCode, driver.MyReferralCode, locationData, driver.FCMToken, driver.JWTToken, driver.LastLocationUpdate, detailsData)
+		driver.ID, driver.Name, driver.Mobile, driver.Photo, driver.VehicleType, driver.VehicleReg, walletDetailsData, driver.WalletBalance, driver.WalletVerified, driver.WalletVerifiedAt, driver.ReferralCode, driver.MyReferralCode, locationData, fcmToken, driver.JWTToken, driver.LastLocationUpdate, detailsData)
 	if err != nil {
 		return err
 	}
