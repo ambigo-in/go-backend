@@ -165,9 +165,8 @@ A production-ready, high-performance Go backend for an ambulance on-demand platf
 │  • Payments      │ │              │ │ • Razorpay         │
 │  • Wallet        │ │              │ │ • Zwitch (Payouts) │
 │  • Sessions      │ │              │ │ • SMS Country      │
-│  • Verification  │ │              │ │ • Cloudshope       │
-│  • Referrals     │ │              │ │ • Google Translate │
-└──────────────────┘ └──────────────┘ └────────────────────┘
+│  • Verification  │ │              │ │ • Google Translate │
+│  • Referrals     │ │              │ └────────────────────┘
 ```
 
 ---
@@ -199,7 +198,7 @@ A production-ready, high-performance Go backend for an ambulance on-demand platf
 ### Payment & Payments
 - **Razorpay**: `github.com/razorpay/razorpay-go`
 - **Payout Integration**: Zwitch API
-- **Call Masking**: Cloudshope API
+- **VoIP Calling**: LiveKit SDK + APNs VoIP / FCM
 
 ### Notifications & Communication
 - **Push Notifications**: Firebase FCM (Cloud Messaging)
@@ -339,10 +338,6 @@ ZWITCH_KEY=<your-key>
 ZWITCH_SECRET=<your-secret>
 ZWITCH_WEBHOOK_SECRET=<your-webhook-secret>
 WITHDRAWAL_FEE=7                    # Percentage deducted
-
-# ========== Call Masking (Cloudshope) ==========
-CLOUDSHOPE_TOKEN=<your-token>
-CLOUDSHOPE_NUMBER=<virtual-number>
 
 # ========== Firebase & Google ==========
 FIREBASE_CREDENTIALS_PATH=firebase-key.json

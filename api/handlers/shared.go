@@ -23,8 +23,9 @@ type SharedHandler struct {
 	AdminStore    *admin.Store
 	HospitalStore *admin.HospitalStore
 	Seeder        *hospital.Seeder
-	WithdrawalFee float64
-	OfferTTL      int
+	WithdrawalFee      float64
+	OfferTTL           int
+	VoIPCallingEnabled bool
 
 	// citySync guards the background per-area seed: one run at a time so a
 	// retry tap can't double-seed. A disconnect can never cancel the job
@@ -62,8 +63,9 @@ func (h *SharedHandler) SetAppConfig(withdrawalFee float64, offerTTL int) {
 func (h *SharedHandler) HandleGetAppConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"withdrawal_fee":   h.WithdrawalFee,
-		"offer_expires_in": h.OfferTTL,
+		"withdrawal_fee":       h.WithdrawalFee,
+		"offer_expires_in":     h.OfferTTL,
+		"voip_calling_enabled": h.VoIPCallingEnabled,
 	})
 }
 

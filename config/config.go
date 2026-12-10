@@ -89,6 +89,16 @@ type AppConfig struct {
 	DispatchOfferTimeoutSec int
 	DriverPresenceTTLSec    int
 	DispatchHospitalFirst   bool
+
+	// LiveKit + Calling (VoIP)
+	LiveKitURL                  string
+	LiveKitAPIKey               string
+	LiveKitAPISecret            string
+	APNsVoIPKeyID               string
+	APNsTeamID                  string
+	APNsVoIPKeyPath             string
+	CallRingTimeoutSec   int
+	CallPostRideGraceSec int
 }
 
 // LoadConfig reads configuration from environment variables
@@ -174,6 +184,15 @@ func LoadConfig() *AppConfig {
 		DispatchOfferTimeoutSec: envIntOrDefault("DISPATCH_OFFER_TIMEOUT_SEC", 120),
 		DriverPresenceTTLSec:    envIntOrDefault("DRIVER_PRESENCE_TTL_SEC", 40),
 		DispatchHospitalFirst:   os.Getenv("DISPATCH_HOSPITAL_FIRST") == "true",
+
+		LiveKitURL:                 os.Getenv("LIVEKIT_URL"),
+		LiveKitAPIKey:              os.Getenv("LIVEKIT_API_KEY"),
+		LiveKitAPISecret:           os.Getenv("LIVEKIT_API_SECRET"),
+		APNsVoIPKeyID:              os.Getenv("APNS_VOIP_KEY_ID"),
+		APNsTeamID:                 envOrDefault("APNS_TEAM_ID", "R3K2MH8LUQ"),
+		APNsVoIPKeyPath:            os.Getenv("APNS_VOIP_KEY_PATH"),
+		CallRingTimeoutSec:   envIntOrDefault("CALL_RING_TIMEOUT_SEC", 30),
+		CallPostRideGraceSec: envIntOrDefault("CALL_POST_RIDE_GRACE_SEC", 900),
 	}
 
 	if cfg.JWTSecret == "" {

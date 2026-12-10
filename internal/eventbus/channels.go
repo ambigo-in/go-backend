@@ -52,6 +52,10 @@ const (
 	// ChannelRideETAUpdate is published when canonical server-side ETA is computed
 	// for an active ride.
 	ChannelRideETAUpdate = "ride:eta_update"
+
+	// Call signaling channels (LiveKit media + Centrifuge signaling)
+	ChannelCallInvited      = "call:invited"
+	ChannelCallStateChanged = "call:state_changed"
 )
 
 // RideETAUpdatePayload carries the canonical server-side ETA broadcast to watchers.
@@ -386,6 +390,27 @@ type SafetyStoppedEmergencyPayload struct {
 	RequestID      string  `json:"request_id,omitempty"`
 }
 
+// CallSignalPayload carries Centrifuge/WS/Push call-signaling transitions so
+// callers, callees, and hospital/ops desks synchronize immediately without exposing PII.
+type CallSignalPayload struct {
+	CallID         string `json:"call_id"`
+	RoomName       string `json:"room_name"`
+	CallType       string `json:"call_type"`
+	Status         string `json:"status"`
+	EndReason      string `json:"end_reason,omitempty"`
+	RideID         string `json:"ride_id,omitempty"`
+	HospitalID     string `json:"hospital_id,omitempty"`
+	SafetyAlertID  string `json:"safety_alert_id,omitempty"`
+	InitiatorRole  string `json:"initiator_role"`
+	InitiatorID    string `json:"initiator_id"`
+	InitiatorLabel string `json:"initiator_label,omitempty"`
+	CalleeRole     string `json:"callee_role"`
+	CalleeID       string `json:"callee_id,omitempty"`
+	CalleeLabel    string `json:"callee_label,omitempty"`
+	CanPublishVideo bool  `json:"can_publish_video"`
+	RequestID      string `json:"request_id,omitempty"`
+}
+
 // ShortRideRef returns the last 6 alphanumeric chars of a ride UUID,
 // uppercase, for human reference ("quote trip 3F2A29 on a call").
 func ShortRideRef(rideID string) string {
@@ -432,5 +457,6 @@ func AnalyticsChannels() []string {
 		ChannelAdminStaffToggled, ChannelAdminStaffDeleted,
 		ChannelReferralCredited,
 		ChannelSafetyStoppedWarn, ChannelSafetyStoppedAlarm,
+		ChannelCallInvited, ChannelCallStateChanged,
 	}
 }

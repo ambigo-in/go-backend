@@ -206,11 +206,10 @@ All errors use a consistent JSON format:
 
 ---
 
-### 10. Shared (6 endpoints)
+### 10. Shared (5 endpoints)
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| POST | `/api/v2/shared/call/mask` | JWT (any) | Masked call via Cloudshope |
 | POST | `/api/v2/shared/updates/ambulance_types/check` | API Key | Ambulance type counter |
 | POST | `/api/v2/shared/ambulance/types/list` | API Key | List ambulance types |
 | POST | `/api/v2/shared/updates/hospitals/check` | API Key | Hospital counter |
@@ -332,8 +331,6 @@ See [WEBSOCKET_DOCUMENTATION.md](WEBSOCKET_DOCUMENTATION.md) for complete WebSoc
 | `ZWITCH_KEY` | No | — | Zwitch payout key |
 | `ZWITCH_SECRET` | No | — | Zwitch payout secret |
 | `ZWITCH_ACCOUNT_ID` | No | — | Zwitch account ID |
-| `CLOUDSHOPE_TOKEN` | No | — | Cloudshope call masking token |
-| `CLOUDSHOPE_NUMBER` | No | — | Cloudshope virtual number |
 | `FIREBASE_CREDENTIALS_PATH` | No | — | Firebase service account JSON path |
 | `ALLOW_STALE_REFRESH_CHAIN` | No | `false` | Enable stale refresh token recovery |
 | `BANK_VERIFICATION_BYPASS` | No | `false` | Skip Zwitch bank verification + first-payout gate (unapproved verification product) |
@@ -380,7 +377,6 @@ ambigo-backend/
 │   ├── pricing/           # Fare calculation engine
 │   ├── referral/          # Referral system
 │   ├── ride/              # Ride store + models
-│   ├── telephony/         # Call masking (Cloudshope)
 │   ├── translation/       # Google Translate
 │   └── websocket/         # WebSocket hub + notifier
 └── interfaces/            # Interface definitions

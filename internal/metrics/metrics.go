@@ -99,6 +99,32 @@ var (
 		Name: "ambigo_analytics_ship_errors_total",
 		Help: "Analytics events dropped after retries, per sink",
 	}, []string{"sink"})
+
+	CallsInitiatedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "ambigo_calls_initiated_total",
+		Help: "Total number of LiveKit voice/video calls initiated",
+	}, []string{"call_type"})
+
+	CallsOutcomeTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "ambigo_calls_outcome_total",
+		Help: "Terminal outcomes for LiveKit calls",
+	}, []string{"call_type", "status", "end_reason"})
+
+	CallSetupDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "ambigo_call_setup_duration_seconds",
+		Help:    "Time from call initiation to callee answer",
+		Buckets: []float64{0.5, 1, 2, 4, 8, 15, 30},
+	})
+
+	APNsVoIPErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "ambigo_apns_voip_errors_total",
+		Help: "Apple PushKit VoIP HTTP/2 delivery failures by status",
+	}, []string{"status_code"})
+
+	LiveKitWebhooksTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "ambigo_livekit_webhooks_total",
+		Help: "LiveKit webhooks processed by event type and status",
+	}, []string{"event_type", "status"})
 )
 
 // Compatibility aliases for checkers expecting alternative variable names

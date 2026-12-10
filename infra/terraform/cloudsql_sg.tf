@@ -11,7 +11,7 @@ resource "google_sql_database_instance" "ambigo_sg" {
   deletion_protection = true
 
   settings {
-    activation_policy            = "ALWAYS"
+    activation_policy            = "NEVER"
     availability_type            = "ZONAL"
     connector_enforcement        = "NOT_REQUIRED"
     deletion_protection_enabled  = true

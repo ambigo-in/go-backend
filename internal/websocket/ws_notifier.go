@@ -31,6 +31,8 @@ func (n *WSNotifier) SubscribeTo(bus *eventbus.InMemoryBus) {
 	bus.Subscribe(eventbus.ChannelAuthLoggedOut, n.handleLoggedOut)
 	bus.Subscribe(eventbus.ChannelSafetyStoppedWarn, n.handleSafetyStoppedWarn)
 	bus.Subscribe(eventbus.ChannelSafetyStoppedAlarm, n.handleSafetyStoppedAlarm)
+	bus.Subscribe(eventbus.ChannelCallInvited, n.handleCallSignal)
+	bus.Subscribe(eventbus.ChannelCallStateChanged, n.handleCallSignal)
 	activityChannels := []string{
 		eventbus.ChannelRideRequested, eventbus.ChannelRideAccepted,
 		eventbus.ChannelRideArrived, eventbus.ChannelRideStarted,
@@ -291,4 +293,27 @@ func (n *WSNotifier) handleSafetyStoppedAlarm(payload []byte) {
 	n.wsManager.SendToRideWatchers(p.RideID, EventSOSAlert, msg)
 	n.wsManager.SendToClient("driver", p.DriverID, EventSOSAlert, msg)
 	n.wsManager.BroadcastToRole("admin", EventSOSAlert, msg)
+}
+
+func (n *WSNotifier) handleCallSignal(payload []byte) {
+	var p eventbus.CallSignalPayload
+	if err := json.Unmarshal(payload, &p); err != nil {
+		logger.Log.Error().Err(err).Msg("WS call signal unmarshal error")
+		return
+	}
+	msgType := CallSignalEventType(p.Status, p.EndReason)
+	if msgType == "" {
+		return
+	}
+	if p.InitiatorID != "" {
+		n.wsManager.SendToClient(p.InitiatorRole, p.InitiatorID, msgType, p)
+	}
+	if p.CalleeID != "" {
+		n.wsManager.SendToClient(p.CalleeRole, p.CalleeID, msgType, p)
+	} else if p.CalleeRole == "admin" {
+		n.wsManager.BroadcastToRole("admin", msgType, p)
+	}
+	if p.RideID != "" {
+		n.wsManager.SendToRideWatchers(p.RideID, msgType, p)
+	}
 }

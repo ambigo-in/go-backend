@@ -25,6 +25,10 @@ import (
 // AccountDeleteHandler implements self-service permanent account deletion across
 // all mobile roles (`user`, `driver`, `unvrf_driver`, `attendant`, `hospital_md`, `admin`)
 // to satisfy Apple App Store Guideline 5.1.1(v).
+type CallAnonymizer interface {
+	AnonymizeAccount(ctx context.Context, role, accountID string) error
+}
+
 type AccountDeleteHandler struct {
 	AuthStore     *auth.Store
 	AdminStore    *admin.Store
@@ -35,6 +39,7 @@ type AccountDeleteHandler struct {
 	LocStore      *location.MemoryStore
 	StorageSvc    *storage.StorageService
 	EventBus      *eventbus.InMemoryBus
+	CallStore     CallAnonymizer
 }
 
 func NewAccountDeleteHandler(
@@ -251,6 +256,11 @@ func (h *AccountDeleteHandler) HandleDeleteAccount(w http.ResponseWriter, r *htt
 
 	// Immediately invalidate in-flight JWTs & active Centrifuge WebSocket connections.
 	middleware.RevokeUserTokens(userID)
+	if h.CallStore != nil {
+		if cErr := h.CallStore.AnonymizeAccount(r.Context(), role, userID); cErr != nil {
+			logger.Log.Warn().Err(cErr).Str("user_id", userID).Str("request_id", reqID).Msg("Failed to anonymize call sessions after account deletion")
+		}
+	}
 	if h.EventBus != nil {
 		h.EventBus.PublishEvent(eventbus.ChannelAuthLoggedOut, eventbus.AuthLoggedOutPayload{
 			UserID: userID, Role: role, RequestID: reqID,

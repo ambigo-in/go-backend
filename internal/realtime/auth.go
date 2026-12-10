@@ -190,6 +190,20 @@ func authorizeChannel(
 		}
 		return centrifuge.ErrorPermissionDenied
 
+	case strings.HasPrefix(channel, "hospital:"):
+		targetHospitalID := strings.TrimPrefix(channel, "hospital:")
+		if targetHospitalID == "" {
+			return centrifuge.ErrorPermissionDenied
+		}
+		if info.Role == "admin" {
+			return nil
+		}
+		if (info.Role == "hospital_md" || info.Role == "hospital_receptionist" || info.Role == "hospital_staff") &&
+			info.HospitalID == targetHospitalID {
+			return nil
+		}
+		return centrifuge.ErrorPermissionDenied
+
 	default:
 		return centrifuge.ErrorPermissionDenied
 	}

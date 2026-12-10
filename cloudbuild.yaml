@@ -76,7 +76,9 @@ steps:
       - '--set-env-vars=GOOGLE_PLACES_API_URL=https://places.googleapis.com/v1/places:searchNearby'
       - '--set-env-vars=GOOGLE_TRANSLATE_API_URL=https://translate.googleapis.com/translate_a/single'
       - '--set-env-vars=ZWITCH_API_BASE_URL=https://api.zwitch.io/v1'
-      - '--set-env-vars=CLOUDSHOPE_API_BASE_URL=https://apiv2.cloudshope.com/api/outboundCall'
+      - '--set-env-vars=CALL_RING_TIMEOUT_SEC=30'
+      - '--set-env-vars=CALL_POST_RIDE_GRACE_SEC=900'
+      - '--set-env-vars=APNS_TEAM_ID=R3K2MH8LUQ'
       # Secrets from Secret Manager (mounted as env vars)
       - '--update-secrets=JWT_SECRET=jwt-secret:latest'
       - '--update-secrets=API_KEY=api-key:latest'
@@ -90,8 +92,6 @@ steps:
       - '--update-secrets=ZWITCH_KEY=zwitch-key:latest'
       - '--update-secrets=ZWITCH_SECRET=zwitch-secret:latest'
       - '--update-secrets=ZWITCH_ACCOUNT_ID=zwitch-account-id:latest'
-      - '--update-secrets=CLOUDSHOPE_TOKEN=cloudshope-token:latest'
-      - '--update-secrets=CLOUDSHOPE_NUMBER=cloudshope-number:latest'
       # Firebase credentials — mounted as a file via Secret Manager
       - '--update-secrets=/app/firebase-key.json=firebase-key:latest'
       - '--set-env-vars=FIREBASE_CREDENTIALS_PATH=/app/firebase-key.json'

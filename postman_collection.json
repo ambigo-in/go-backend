@@ -1022,28 +1022,8 @@
     },
     {
       "name": "Shared",
-      "description": "Shared endpoints available to all clients — call masking, ambulance types, hospitals, feedback.",
+      "description": "Shared endpoints available to all clients — ambulance types, hospitals, feedback.",
       "item": [
-        {
-          "name": "Call Mask",
-          "request": {
-            "method": "POST",
-            "header": [
-              { "key": "Content-Type", "value": "application/json" },
-              { "key": "Authorization", "value": "Bearer {{access_token}}" }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"from_number\": \"9876543210\",\n  \"to_number\": \"9876543211\"\n}"
-            },
-            "url": {
-              "raw": "{{base_url}}/api/v2/shared/call/mask",
-              "host": ["{{base_url}}"],
-              "path": ["api", "v2", "shared", "call", "mask"]
-            },
-            "description": "Initiates a masked phone call via Cloudshope.\n\n**Auth**: JWT (any role)\n**Required**: `from_number`, `to_number`"
-          }
-        },
         {
           "name": "Check Ambulance Type Updates",
           "request": {

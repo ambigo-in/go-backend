@@ -132,10 +132,9 @@
 | 38 | POST | `/api/v2/fare/estimate` |
 | 39 | POST | `/api/v2/payment/pending` |
 | 40 | POST | `/api/v2/payment/ride` |
-| 41 | POST | `/api/v2/shared/call/mask` |
-| 42 | POST | `/api/v2/shared/feedback/submit` |
-| 43 | POST | `/api/v2/driver/verification/check` |
-| 44 | POST | `/api/v2/referral/rewards` |
+| 41 | POST | `/api/v2/shared/feedback/submit` |
+| 42 | POST | `/api/v2/driver/verification/check` |
+| 43 | POST | `/api/v2/referral/rewards` |
 
 ### JWT Protected (Admin Role)
 | # | Method | Path |

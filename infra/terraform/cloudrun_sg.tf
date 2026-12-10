@@ -25,7 +25,7 @@ resource "google_cloud_run_v2_service" "ambigo_server_sg" {
     max_instance_request_concurrency = 80
 
     scaling {
-      min_instance_count = 1
+      min_instance_count = 0
       max_instance_count = 1
     }
 
@@ -122,5 +122,20 @@ resource "google_cloud_run_v2_service" "ambigo_server_sg" {
       template[0].containers[0].image,
       template[0].containers[0].env,
     ]
+  }
+}
+
+resource "google_cloud_run_domain_mapping" "api_ambigo_in" {
+  location = "asia-southeast1"
+  name     = "api.ambigo.in"
+  project  = var.project_id
+
+  metadata {
+    namespace = var.project_id
+  }
+
+  spec {
+    route_name       = google_cloud_run_v2_service.ambigo_server_sg.name
+    certificate_mode = "AUTOMATIC"
   }
 }

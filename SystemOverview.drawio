@@ -120,7 +120,7 @@
         <mxCell id="bSubs" value="WSNotifier · FCMNotifier · MetricsCollector&#xa;AuditLogger · CacheInvalidator · AnalyticsTracker" style="rounded=1;arcSize=8;fillColor=#0F2E1F;strokeColor=#22C55E;fontColor=#86EFAC;fontSize=7.5;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
           <mxGeometry x="970" y="646" width="376" height="36" as="geometry"/>
         </mxCell>
-        <mxCell id="bOtherSmall" value="driver · user · admin&#xa;telephony (Cloudshope) · translation" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=8;fontColor=#6EE7B7;" vertex="1" parent="1">
+        <mxCell id="bOtherSmall" value="driver · user · admin&#xa;calling (LiveKit) · translation" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=8;fontColor=#6EE7B7;" vertex="1" parent="1">
           <mxGeometry x="970" y="686" width="376" height="22" as="geometry"/>
         </mxCell>
 
@@ -176,7 +176,7 @@
         <mxCell id="bGoogle" value="Google APIs&#xa;Routes · Places · Translate&#xa;RouteClient · PlacesClient" style="rounded=1;arcSize=10;fillColor=#2A0F1A;strokeColor=#F43F5E;fontColor=#FECDD3;fontSize=10;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
           <mxGeometry x="590" y="1136" width="260" height="90" as="geometry"/>
         </mxCell>
-        <mxCell id="bTel" value="Cloudshope&#xa;Call masking&#xa;telephony" style="rounded=1;arcSize=10;fillColor=#2A0F1A;strokeColor=#F43F5E;fontColor=#FECDD3;fontSize=10;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+        <mxCell id="bTel" value="LiveKit&#xa;VoIP calling&#xa;WebRTC" style="rounded=1;arcSize=10;fillColor=#2A0F1A;strokeColor=#F43F5E;fontColor=#FECDD3;fontSize=10;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
           <mxGeometry x="870" y="1136" width="210" height="90" as="geometry"/>
         </mxCell>
         <mxCell id="bObs2" value="Prometheus · zerolog&#xa;H3-go · /metrics" style="rounded=1;arcSize=10;fillColor=#0F172A;strokeColor=#475569;fontColor=#94A3B8;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">

@@ -49,6 +49,14 @@ type HubConfig struct {
 	ProcessLocationFn func(driverID, role, sessionID string, lat, lng float64)
 	TouchDriverFn     func(driverID string) bool
 	DeclineFn         func(ctx context.Context, rideID, driverID string)
+	CallHandler       CallRPCHandler
+}
+
+// CallRPCHandler processes call-signaling RPCs arriving over Centrifuge.
+type CallRPCHandler interface {
+	HandleCallRingingRPC(ctx context.Context, callID, actorRole, actorID, hospitalID string) error
+	HandleCallDeclineRPC(ctx context.Context, callID, actorRole, actorID, hospitalID, reason string) error
+	HandleCallEndRPC(ctx context.Context, callID, actorRole, actorID, hospitalID string) error
 }
 
 type clientEntry struct {
@@ -464,6 +472,37 @@ func (h *Hub) handleRPC(info clientInfo, e centrifuge.RPCEvent, cb centrifuge.RP
 		reply, _ := json.Marshal(map[string]any{"ok": true})
 		cb(centrifuge.RPCReply{Data: reply}, nil)
 
+	case "call_ringing", "call_decline", "call_end":
+		if h.cfg.CallHandler == nil {
+			cb(centrifuge.RPCReply{}, centrifuge.ErrorMethodNotFound)
+			return
+		}
+		var req struct {
+			CallID string `json:"call_id"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(e.Data, &req); err != nil || req.CallID == "" {
+			cb(centrifuge.RPCReply{}, centrifuge.ErrorBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var err error
+		switch e.Method {
+		case "call_ringing":
+			err = h.cfg.CallHandler.HandleCallRingingRPC(ctx, req.CallID, info.Role, info.ID, info.HospitalID)
+		case "call_decline":
+			err = h.cfg.CallHandler.HandleCallDeclineRPC(ctx, req.CallID, info.Role, info.ID, info.HospitalID, req.Reason)
+		case "call_end":
+			err = h.cfg.CallHandler.HandleCallEndRPC(ctx, req.CallID, info.Role, info.ID, info.HospitalID)
+		}
+		if err != nil {
+			cb(centrifuge.RPCReply{}, centrifuge.ErrorPermissionDenied)
+			return
+		}
+		reply, _ := json.Marshal(map[string]any{"ok": true})
+		cb(centrifuge.RPCReply{Data: reply}, nil)
+
 	default:
 		cb(centrifuge.RPCReply{}, centrifuge.ErrorMethodNotFound)
 	}
@@ -538,6 +577,13 @@ func (h *Hub) PublishToAdmin(channelSuffix, msgType string, payload any) {
 		return
 	}
 	_ = h.Publish("admin:"+channelSuffix, msgType, payload)
+}
+
+// PublishToHospital publishes an event onto hospital:<hospitalID>.
+func (h *Hub) PublishToHospital(hospitalID, msgType string, payload any) {
+	if hospitalID != "" {
+		_ = h.Publish("hospital:"+hospitalID, msgType, payload)
+	}
 }
 
 func historyPolicy(channel string) (int, time.Duration) {
