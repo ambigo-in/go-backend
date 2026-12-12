@@ -21,6 +21,7 @@ const (
 	EventRideReassignedAway = "RIDE_REASSIGNED_AWAY"
 	EventNewIncoming        = "NEW_INCOMING"
 	EventRideETAUpdate      = "RIDE_ETA_UPDATE"
+	EventRideChatMessage    = "RIDE_CHAT_MESSAGE"
 
 	// Call signaling events (LiveKit + Centrifuge/WS)
 	EventCallInvite       = "CALL_INVITE"

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -337,8 +338,134 @@ func TestAttendantSecurity_CurrentRideContactAndCondition(t *testing.T) {
 				if rr.Code != tc.want {
 					t.Fatalf("status = %d, want %d; body=%s", rr.Code, tc.want, rr.Body.String())
 				}
+				if tc.want == http.StatusOK {
+					var resp map[string]any
+					if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+						t.Fatalf("unmarshal response: %v", err)
+					}
+					cu, _ := resp["condition_update"].(map[string]any)
+					if cu == nil || cu["id"] == "" || cu["source"] == "" {
+						t.Fatalf("expected condition_update metadata (id, source), got %v", resp)
+					}
+				}
 			})
 		}
 	})
+
+	t.Run("ride_chat_text_and_image_security", func(t *testing.T) {
+		hosp1 := ids.New()
+		hosp2 := ids.New()
+		ride1.HospitalID = &hosp1
+
+		// Assigned attendant can send text message
+		req := withRoleCtx(
+			httptest.NewRequest(http.MethodPost, "/api/v2/rides/chat", bytes.NewBufferString(`{"ride_id":"`+ride1ID+`","body":"SpO2 96%, stable"}`)),
+			attAssigned,
+			"attendant",
+		)
+		rr := httptest.NewRecorder()
+		h.HandleSendRideChat(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("attendant send text status = %d, want 200; body=%s", rr.Code, rr.Body.String())
+		}
+
+		// Blank message rejected
+		reqBlank := withRoleCtx(
+			httptest.NewRequest(http.MethodPost, "/api/v2/rides/chat", bytes.NewBufferString(`{"ride_id":"`+ride1ID+`","body":"   "}`)),
+			attAssigned,
+			"attendant",
+		)
+		rrBlank := httptest.NewRecorder()
+		h.HandleSendRideChat(rrBlank, reqBlank)
+		if rrBlank.Code != http.StatusBadRequest {
+			t.Fatalf("blank text status = %d, want 400", rrBlank.Code)
+		}
+
+		// Wrong attendant rejected
+		reqOther := withRoleCtx(
+			httptest.NewRequest(http.MethodPost, "/api/v2/rides/chat", bytes.NewBufferString(`{"ride_id":"`+ride1ID+`","body":"hi"}`)),
+			attOtherDriver,
+			"attendant",
+		)
+		rrOther := httptest.NewRecorder()
+		h.HandleSendRideChat(rrOther, reqOther)
+		if rrOther.Code != http.StatusForbidden {
+			t.Fatalf("other attendant text status = %d, want 403", rrOther.Code)
+		}
+
+		// Non-image upload rejected
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("ride_id", ride1ID)
+		fw, _ := mw.CreateFormFile("image", "bad.txt")
+		_, _ = fw.Write([]byte("plain text not an image"))
+		_ = mw.Close()
+		reqBadImg := withRoleCtx(httptest.NewRequest(http.MethodPost, "/api/v2/rides/chat/image", &buf), attAssigned, "attendant")
+		reqBadImg.Header.Set("Content-Type", mw.FormDataContentType())
+		rrBadImg := httptest.NewRecorder()
+		h.HandleSendRideChatImage(rrBadImg, reqBadImg)
+		if rrBadImg.Code != http.StatusBadRequest {
+			t.Fatalf("non-image upload status = %d, want 400; body=%s", rrBadImg.Code, rrBadImg.Body.String())
+		}
+
+		// Hospital reply enforces hospital ownership
+		reqHosp2 := withRoleCtx(
+			httptest.NewRequest(http.MethodPost, "/api/v2/hospital/rides/chat", bytes.NewBufferString(`{"ride_id":"`+ride1ID+`","body":"Bay 2 ready"}`)),
+			ids.New(),
+			"hospital_receptionist",
+		)
+		reqHosp2 = reqHosp2.WithContext(context.WithValue(reqHosp2.Context(), middleware.HospitalIDKey, hosp2))
+		rrHosp2 := httptest.NewRecorder()
+		h.HandleHospitalSendRideChat(rrHosp2, reqHosp2)
+		if rrHosp2.Code != http.StatusForbidden {
+			t.Fatalf("wrong hospital reply status = %d, want 403", rrHosp2.Code)
+		}
+
+		reqHosp1 := withRoleCtx(
+			httptest.NewRequest(http.MethodPost, "/api/v2/hospital/rides/chat", bytes.NewBufferString(`{"ride_id":"`+ride1ID+`","body":"Bay 2 ready"}`)),
+			ids.New(),
+			"hospital_receptionist",
+		)
+		reqHosp1 = reqHosp1.WithContext(context.WithValue(reqHosp1.Context(), middleware.HospitalIDKey, hosp1))
+		rrHosp1 := httptest.NewRecorder()
+		h.HandleHospitalSendRideChat(rrHosp1, reqHosp1)
+		if rrHosp1.Code != http.StatusOK {
+			t.Fatalf("assigned hospital reply status = %d, want 200; body=%s", rrHosp1.Code, rrHosp1.Body.String())
+		}
+
+		// Ride chat media ACL allows ride participants & assigned hospital, denies strangers
+		mh := &MediaHandler{
+			RideStore: ride.NewStoreWithDB(db),
+			AttendantStore: fakeAttendantMap(attendants),
+		}
+		mediaPath := "rides/" + ride1ID + "/chat/" + ids.New() + ".jpg"
+		if !mh.authorizeRideMediaAccess(context.Background(), &auth.Claims{ID: user1, Role: "user"}, mediaPath) {
+			t.Fatalf("expected patient user1 allowed to view ride media")
+		}
+		if !mh.authorizeRideMediaAccess(context.Background(), &auth.Claims{ID: driver1, Role: "driver"}, mediaPath) {
+			t.Fatalf("expected driver1 allowed to view ride media")
+		}
+		if !mh.authorizeRideMediaAccess(context.Background(), &auth.Claims{ID: attAssigned, Role: "attendant"}, mediaPath) {
+			t.Fatalf("expected assigned attendant allowed to view ride media")
+		}
+		if !mh.authorizeRideMediaAccess(context.Background(), &auth.Claims{ID: ids.New(), Role: "hospital_receptionist", HospitalID: hosp1}, mediaPath) {
+			t.Fatalf("expected assigned hospital staff allowed to view ride media")
+		}
+		if mh.authorizeRideMediaAccess(context.Background(), &auth.Claims{ID: user2, Role: "user"}, mediaPath) {
+			t.Fatalf("expected unrelated user2 denied")
+		}
+		if mh.authorizeRideMediaAccess(context.Background(), &auth.Claims{ID: attOtherDriver, Role: "attendant"}, mediaPath) {
+			t.Fatalf("expected other driver's attendant denied")
+		}
+		if mh.authorizeRideMediaAccess(context.Background(), &auth.Claims{ID: ids.New(), Role: "hospital_receptionist", HospitalID: hosp2}, mediaPath) {
+			t.Fatalf("expected unrelated hospital staff denied")
+		}
+	})
+}
+
+type fakeAttendantMap map[string]*auth.AmbulanceAttendant
+
+func (m fakeAttendantMap) FindAmbulanceAttendantByID(_ context.Context, id string) (*auth.AmbulanceAttendant, error) {
+	return m[id], nil
 }
 

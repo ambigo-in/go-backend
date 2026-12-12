@@ -1132,6 +1132,9 @@ func (s *Store) GetCurrentRide(ctx context.Context, entityID string, role string
 // In Postgres this is INSERT INTO ride_condition_updates + UPDATE rides SET latest_condition.
 // Replaces Mongo $push + $set atomic op.
 func (s *Store) AppendConditionUpdate(ctx context.Context, rideID string, upd ConditionUpdate) error {
+	if upd.ID == "" {
+		upd.ID = ids.New()
+	}
 	data, err := json.Marshal(upd)
 	if err != nil {
 		return fmt.Errorf("marshal condition: %w", err)
@@ -1145,7 +1148,7 @@ func (s *Store) AppendConditionUpdate(ctx context.Context, rideID string, upd Co
 		defer func() { _ = tx.Rollback(ctx) }()
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO ride_condition_updates (id, ride_id, level, severity, note, source, created_at) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7)`,
-			ids.New(), rideID, upd.Level, upd.Severity, upd.Note, upd.Source, upd.CreatedAt,
+			upd.ID, rideID, upd.Level, upd.Severity, upd.Note, upd.Source, upd.CreatedAt,
 		); err != nil {
 			return err
 		}
@@ -1157,7 +1160,7 @@ func (s *Store) AppendConditionUpdate(ctx context.Context, rideID string, upd Co
 	// Fallback without pool Tx (e.g. when using DBTX directly)
 	if _, err := s.db.Exec(ctx,
 		`INSERT INTO ride_condition_updates (id, ride_id, level, severity, note, source, created_at) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7)`,
-		ids.New(), rideID, upd.Level, upd.Severity, upd.Note, upd.Source, upd.CreatedAt,
+		upd.ID, rideID, upd.Level, upd.Severity, upd.Note, upd.Source, upd.CreatedAt,
 	); err != nil {
 		return err
 	}
@@ -1225,7 +1228,7 @@ func (s *Store) ListRidesByHospitalSince(ctx context.Context, hospitalID string,
 // ListConditionUpdates returns full chat history for a ride, ordered oldest -> newest.
 // Used by hospital portal to render WhatsApp-like timeline instead of just latest_condition.
 func (s *Store) ListConditionUpdates(ctx context.Context, rideID string) ([]ConditionUpdate, error) {
-	rows, err := s.db.Query(ctx, `SELECT level, severity, note, source, created_at FROM ride_condition_updates WHERE ride_id=$1::uuid ORDER BY created_at ASC`, rideID)
+	rows, err := s.db.Query(ctx, `SELECT id::text, level, severity, note, source, created_at FROM ride_condition_updates WHERE ride_id=$1::uuid ORDER BY created_at ASC`, rideID)
 	if err != nil {
 		return nil, err
 	}
@@ -1233,7 +1236,7 @@ func (s *Store) ListConditionUpdates(ctx context.Context, rideID string) ([]Cond
 	var out []ConditionUpdate
 	for rows.Next() {
 		var cu ConditionUpdate
-		if err := rows.Scan(&cu.Level, &cu.Severity, &cu.Note, &cu.Source, &cu.CreatedAt); err != nil {
+		if err := rows.Scan(&cu.ID, &cu.Level, &cu.Severity, &cu.Note, &cu.Source, &cu.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, cu)
@@ -1253,7 +1256,7 @@ func (s *Store) ListConditionUpdatesBatch(ctx context.Context, rideIDs []string)
 	if len(rideIDs) == 0 {
 		return map[string][]ConditionUpdate{}, nil
 	}
-	rows, err := s.db.Query(ctx, `SELECT ride_id::text, level, severity, note, source, created_at FROM ride_condition_updates WHERE ride_id = ANY($1::uuid[]) ORDER BY ride_id, created_at ASC`, rideIDs)
+	rows, err := s.db.Query(ctx, `SELECT ride_id::text, id::text, level, severity, note, source, created_at FROM ride_condition_updates WHERE ride_id = ANY($1::uuid[]) ORDER BY ride_id, created_at ASC`, rideIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1262,7 +1265,7 @@ func (s *Store) ListConditionUpdatesBatch(ctx context.Context, rideIDs []string)
 	for rows.Next() {
 		var rideID string
 		var cu ConditionUpdate
-		if err := rows.Scan(&rideID, &cu.Level, &cu.Severity, &cu.Note, &cu.Source, &cu.CreatedAt); err != nil {
+		if err := rows.Scan(&rideID, &cu.ID, &cu.Level, &cu.Severity, &cu.Note, &cu.Source, &cu.CreatedAt); err != nil {
 			return nil, err
 		}
 		m[rideID] = append(m[rideID], cu)
@@ -1309,6 +1312,114 @@ func (s *Store) PopulateConditionUpdates(ctx context.Context, rides []*Ride) err
 	for _, r := range rides {
 		if cu, ok := batch[r.ID]; ok {
 			r.ConditionUpdates = cu
+		}
+	}
+	return nil
+}
+
+// AppendChatMessage inserts a free-text or image chat message for a ride without
+// altering rides.latest_condition.
+func (s *Store) AppendChatMessage(ctx context.Context, msg *ChatMessage) error {
+	if msg == nil {
+		return errors.New("nil chat message")
+	}
+	if msg.ID == "" {
+		msg.ID = ids.New()
+	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.Exec(ctx,
+		`INSERT INTO ride_chat_messages (id, ride_id, message_type, body, media_path, sender_id, source, created_at)
+		 VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8)`,
+		msg.ID, msg.RideID, msg.MessageType, msg.Body, msg.MediaPath, msg.SenderID, msg.Source, msg.CreatedAt,
+	)
+	return err
+}
+
+// ListChatMessages returns chat messages for a ride, ordered oldest -> newest.
+func (s *Store) ListChatMessages(ctx context.Context, rideID string) ([]ChatMessage, error) {
+	rows, err := s.db.Query(ctx,
+		`SELECT id::text, ride_id::text, message_type, body, media_path, sender_id, source, created_at
+		 FROM ride_chat_messages WHERE ride_id=$1::uuid ORDER BY created_at ASC`,
+		rideID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatMessage
+	for rows.Next() {
+		var m ChatMessage
+		if err := rows.Scan(&m.ID, &m.RideID, &m.MessageType, &m.Body, &m.MediaPath, &m.SenderID, &m.Source, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		if m.MediaPath != "" {
+			m.MediaURL = "/api/v2/media/view?path=" + m.MediaPath
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []ChatMessage{}
+	}
+	return out, nil
+}
+
+// ListChatMessagesBatch fetches chat messages for multiple rides in one query.
+func (s *Store) ListChatMessagesBatch(ctx context.Context, rideIDs []string) (map[string][]ChatMessage, error) {
+	if len(rideIDs) == 0 {
+		return map[string][]ChatMessage{}, nil
+	}
+	rows, err := s.db.Query(ctx,
+		`SELECT id::text, ride_id::text, message_type, body, media_path, sender_id, source, created_at
+		 FROM ride_chat_messages WHERE ride_id = ANY($1::uuid[]) ORDER BY ride_id, created_at ASC`,
+		rideIDs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	m := make(map[string][]ChatMessage, len(rideIDs))
+	for rows.Next() {
+		var msg ChatMessage
+		if err := rows.Scan(&msg.ID, &msg.RideID, &msg.MessageType, &msg.Body, &msg.MediaPath, &msg.SenderID, &msg.Source, &msg.CreatedAt); err != nil {
+			return nil, err
+		}
+		if msg.MediaPath != "" {
+			msg.MediaURL = "/api/v2/media/view?path=" + msg.MediaPath
+		}
+		m[msg.RideID] = append(m[msg.RideID], msg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range rideIDs {
+		if _, ok := m[id]; !ok {
+			m[id] = []ChatMessage{}
+		}
+	}
+	return m, nil
+}
+
+// PopulateChatMessages fills Ride.ChatMessages for each ride in slice.
+func (s *Store) PopulateChatMessages(ctx context.Context, rides []*Ride) error {
+	if len(rides) == 0 {
+		return nil
+	}
+	rideIDs := make([]string, 0, len(rides))
+	for _, r := range rides {
+		rideIDs = append(rideIDs, r.ID)
+	}
+	batch, err := s.ListChatMessagesBatch(ctx, rideIDs)
+	if err != nil {
+		return err
+	}
+	for _, r := range rides {
+		if msgs, ok := batch[r.ID]; ok {
+			r.ChatMessages = msgs
 		}
 	}
 	return nil

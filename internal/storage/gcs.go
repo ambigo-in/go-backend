@@ -115,6 +115,31 @@ func (s *StorageService) UploadBase64IfImage(ctx context.Context, objectPath str
 	return url, nil
 }
 
+// UploadBytes writes raw image bytes to GCS at objectPath and returns the authenticated view URL.
+func (s *StorageService) UploadBytes(ctx context.Context, objectPath string, data []byte, contentType string) (string, error) {
+	objectPath = strings.TrimPrefix(objectPath, "/")
+	if objectPath == "" || len(data) == 0 {
+		return "", fmt.Errorf("empty object path or data")
+	}
+	if contentType == "" {
+		contentType = http.DetectContentType(data)
+	}
+	bucket := s.client.Bucket(s.bucketName)
+	obj := bucket.Object(objectPath)
+	writer := obj.NewWriter(ctx)
+	writer.ContentType = contentType
+	writer.CacheControl = "private, max-age=86400"
+
+	if _, err := io.Copy(writer, bytes.NewReader(data)); err != nil {
+		_ = writer.Close()
+		return "", fmt.Errorf("failed to upload bytes to GCS: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return "", fmt.Errorf("failed to complete GCS upload: %w", err)
+	}
+	return fmt.Sprintf("/api/v2/media/view?path=%s", objectPath), nil
+}
+
 // StreamObject opens a reader for an object in the private GCS bucket and returns the reader, contentType, and error.
 func (s *StorageService) StreamObject(ctx context.Context, objectPath string) (io.ReadCloser, string, error) {
 	objectPath = strings.TrimPrefix(objectPath, "/")

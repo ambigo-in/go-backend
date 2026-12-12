@@ -234,6 +234,8 @@ func main() {
 	profileHandler.SetAdminStore(adminStore)
 	verificationHandler := handlers.NewVerificationHandler(authStore, storageService)
 	mediaHandler := handlers.NewMediaHandler(storageService, appConfig.JWTSecret, jwtOpts...)
+	mediaHandler.RideStore = rideStore
+	mediaHandler.AttendantStore = authStore
 	paymentHandler := handlers.NewPaymentHandler(paymentStore, eventBus, rzpService, walletStore, appConfig.RazorpayWebhookSecret)
 	resendMailer := mailer.NewResendMailer(appConfig)
 	adminHandler := handlers.NewAdminHandler(adminStore, authStore, eventBus, hospitalStore, hospitalCityStore, pendingHospitalStore, counterStore, rideStore, appConfig.JWTSecret, smsCfg, resendMailer)
@@ -259,6 +261,7 @@ func main() {
 	attendantAuthHandler := handlers.NewAttendantAuthHandler(authStore, appConfig.JWTSecret, smsCfg, eventBus)
 	driverAttendantHandler := handlers.NewDriverAttendantHandler(authStore)
 	hospitalDashboardHandler := handlers.NewHospitalDashboardHandler(rideStore, hospitalStore, adminStore, authStore, wsManager, eventBus)
+	hospitalDashboardHandler.StorageSvc = storageService
 	offerHandler := handlers.NewOfferHandler(offerStore, eventBus)
 	sharedHandler := handlers.NewSharedHandler(counterStore, adminStore, hospitalStore, hospitalSeeder)
 	sharedHandler.SetAppConfig(appConfig.WithdrawalFee, appConfig.DispatchOfferTimeoutSec)
@@ -693,6 +696,10 @@ func main() {
 	// In-ride patient condition update (ALS/BLS/Emergency/SOS) — user or attendant
 	mux.Handle("POST /api/v2/rides/condition", requireUserOrAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleUpdateRideCondition)))
 	mux.Handle("POST /api/v2/rides/{id}/condition", requireUserOrAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleUpdateRideCondition)))
+	// In-ride WhatsApp-style text & photo chat — user, attendant, or assigned hospital
+	mux.Handle("POST /api/v2/rides/chat", requireUserOrAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleSendRideChat)))
+	mux.Handle("POST /api/v2/rides/chat/image", requireUserOrAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleSendRideChatImage)))
+	mux.Handle("POST /api/v2/hospital/rides/chat", requireAnyHospital(http.HandlerFunc(hospitalDashboardHandler.HandleHospitalSendRideChat)))
 	// Attendant: get hospital contact for a ride
 	mux.Handle("POST /api/v2/attendant/hospital/contact", requireAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleAttendantHospitalContact)))
 	mux.Handle("POST /api/v2/attendant/rides/current", requireAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleAttendantCurrentRide)))

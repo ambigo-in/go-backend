@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -9,15 +10,23 @@ import (
 	"ambigo-backend/api/middleware"
 	"ambigo-backend/api/response"
 	"ambigo-backend/internal/auth"
+	"ambigo-backend/internal/ids"
 	"ambigo-backend/internal/logger"
+	"ambigo-backend/internal/ride"
 	"ambigo-backend/internal/storage"
 	"github.com/golang-jwt/jwt/v5"
 )
 
 type MediaHandler struct {
-	StorageSvc *storage.StorageService
-	JWTSecret  string
-	JWTOpts    []jwt.ParserOption
+	StorageSvc     *storage.StorageService
+	JWTSecret      string
+	JWTOpts        []jwt.ParserOption
+	RideStore      interface {
+		GetRideByID(ctx context.Context, rideID string) (*ride.Ride, error)
+	}
+	AttendantStore interface {
+		FindAmbulanceAttendantByID(ctx context.Context, id string) (*auth.AmbulanceAttendant, error)
+	}
 }
 
 func NewMediaHandler(storageSvc *storage.StorageService, jwtSecret string, jwtOpts ...jwt.ParserOption) *MediaHandler {
@@ -83,12 +92,19 @@ func (h *MediaHandler) HandleViewMedia(w http.ResponseWriter, r *http.Request) {
 	//    amb_inside.jpg), and ambulance category icons.
 	// Sensitive identity & KYC documents remain strictly restricted to admin and owner.
 	isAdmin := claims.Role == "admin" || claims.AdminRole != ""
-	isOwner := claims.ID != "" && strings.Contains(objectPath, claims.ID)
-	isDisplayMedia := isPublicDisplayMedia(objectPath)
+	if strings.HasPrefix(strings.ToLower(objectPath), "rides/") {
+		if !isAdmin && !h.authorizeRideMediaAccess(r.Context(), claims, objectPath) {
+			response.Error(w, "Forbidden: you do not have permission to view this ride media", http.StatusForbidden)
+			return
+		}
+	} else {
+		isOwner := claims.ID != "" && strings.Contains(objectPath, claims.ID)
+		isDisplayMedia := isPublicDisplayMedia(objectPath)
 
-	if !isAdmin && !isOwner && !isDisplayMedia {
-		response.Error(w, "Forbidden: you do not have permission to view this media", http.StatusForbidden)
-		return
+		if !isAdmin && !isOwner && !isDisplayMedia {
+			response.Error(w, "Forbidden: you do not have permission to view this media", http.StatusForbidden)
+			return
+		}
 	}
 
 	// Fetch reader stream from GCS
@@ -110,6 +126,37 @@ func (h *MediaHandler) HandleViewMedia(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.Copy(w, reader); err != nil {
 		logger.Log.Error().Err(err).Str("path", objectPath).Msg("Error streaming bytes to client")
 	}
+}
+
+func (h *MediaHandler) authorizeRideMediaAccess(ctx context.Context, claims *auth.Claims, objectPath string) bool {
+	if h.RideStore == nil || claims == nil {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(objectPath, "/"), "/")
+	if len(parts) < 3 || !strings.EqualFold(parts[0], "rides") || !ids.IsValid(parts[1]) {
+		return false
+	}
+	rideDoc, err := h.RideStore.GetRideByID(ctx, parts[1])
+	if err != nil || rideDoc == nil {
+		return false
+	}
+	if claims.Role == "user" && rideDoc.UserID == claims.ID {
+		return true
+	}
+	if (claims.Role == "driver" || claims.Role == "unvrf_driver") && rideDoc.DriverID != nil && *rideDoc.DriverID == claims.ID {
+		return true
+	}
+	if (claims.Role == "hospital_md" || claims.Role == "hospital_receptionist" || claims.Role == "hospital_staff") &&
+		claims.HospitalID != "" && rideDoc.HospitalID != nil && *rideDoc.HospitalID == claims.HospitalID {
+		return true
+	}
+	if claims.Role == "attendant" && h.AttendantStore != nil && rideDoc.DriverID != nil {
+		att, attErr := h.AttendantStore.FindAmbulanceAttendantByID(ctx, claims.ID)
+		if attErr == nil && att != nil && att.Active && att.AssignedDriverID != nil && *att.AssignedDriverID == *rideDoc.DriverID {
+			return true
+		}
+	}
+	return false
 }
 
 // isPublicDisplayMedia returns true for media assets intended for general authenticated
