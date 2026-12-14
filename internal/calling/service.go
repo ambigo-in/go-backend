@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"ambigo-backend/internal/admin"
@@ -87,8 +88,16 @@ type Service struct {
 	rides     RideLookup
 	accounts  AccountLookup
 	hospitals HospitalLookup
-	presence  PresenceChecker
-	cfg       ServiceConfig
+	presence    PresenceChecker
+	cfg         ServiceConfig
+	triageLocks sync.Map // map[rideID string]*sync.Mutex
+}
+
+func (s *Service) lockRideTriage(rideID string) func() {
+	v, _ := s.triageLocks.LoadOrStore(rideID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 func NewService(
@@ -191,6 +200,58 @@ func (s *Service) InitiateCall(ctx context.Context, in InitiateInput) (*Initiate
 	callerParty, calleeParty, hospitalID, canVideo, err := s.resolveParties(ctx, in)
 	if err != nil {
 		return nil, err
+	}
+
+	if in.CallType == CallTypeTriageVideo && in.RideID != "" {
+		unlock := s.lockRideTriage(in.RideID)
+		defer unlock()
+
+		if existingCalls, listErr := s.store.ListActiveRideCalls(ctx, in.RideID); listErr == nil {
+			for i := range existingCalls {
+				ex := &existingCalls[i]
+				if ex.CallType != CallTypeTriageVideo || ex.Status.IsTerminal() {
+					continue
+				}
+				if !ex.IsParticipant(callerParty.role, callerParty.id, hospitalID) {
+					continue
+				}
+				// Simultaneous glare or repeat tap on the same ride: join the active triage session
+				// instead of creating a conflicting second LiveKit room.
+				if ex.InitiatorRole == callerParty.role && ex.InitiatorID != nil && *ex.InitiatorID == callerParty.id {
+					callerIdentity := Identity(callerParty.role, callerParty.id)
+					tok, tErr := s.livekit.MintToken(ex.RoomName, callerIdentity, callerParty.displayName, canVideo, s.cfg.TokenTTL)
+					if tErr != nil {
+						return nil, tErr
+					}
+					return &InitiateResult{
+						CallID:          ex.ID,
+						RoomName:        ex.RoomName,
+						LiveKitURL:      s.livekit.ClientURL(),
+						Token:           tok,
+						CallType:        ex.CallType,
+						Status:          ex.Status,
+						CalleeLabel:     calleeParty.displayName,
+						CanPublishVideo: canVideo,
+						RideID:          in.RideID,
+					}, nil
+				}
+				acc, accErr := s.AcceptCall(ctx, ex.ID, callerParty.role, callerParty.id, hospitalID)
+				if accErr != nil {
+					return nil, accErr
+				}
+				return &InitiateResult{
+					CallID:          acc.CallID,
+					RoomName:        acc.RoomName,
+					LiveKitURL:      acc.LiveKitURL,
+					Token:           acc.Token,
+					CallType:        acc.CallType,
+					Status:          acc.Status,
+					CalleeLabel:     acc.CallerLabel,
+					CanPublishVideo: acc.CanPublishVideo,
+					RideID:          acc.RideID,
+				}, nil
+			}
+		}
 	}
 
 	callerBusy, err := s.store.HasActiveCall(ctx, callerParty.role, callerParty.id)

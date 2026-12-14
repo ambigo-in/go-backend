@@ -732,6 +732,7 @@ func (h *HospitalDashboardHandler) HandleSendRideChat(w http.ResponseWriter, r *
 		CreatedAt:   time.Now().UTC(),
 	}
 	if err := h.persistAndBroadcastChatMessage(r.Context(), rideDoc, msg); err != nil {
+		logger.Log.Error().Err(err).Str("ride_id", rideDoc.ID).Str("role", role).Msg("HandleSendRideChat persist failed")
 		response.Error(w, "Failed to send message", http.StatusInternalServerError)
 		return
 	}
@@ -915,6 +916,7 @@ func (h *HospitalDashboardHandler) HandleHospitalSendRideChat(w http.ResponseWri
 		CreatedAt:   time.Now().UTC(),
 	}
 	if err := h.persistAndBroadcastChatMessage(r.Context(), rideDoc, msg); err != nil {
+		logger.Log.Error().Err(err).Str("ride_id", rideDoc.ID).Str("role", role).Msg("HandleHospitalSendRideChat persist failed")
 		response.Error(w, "Failed to send reply", http.StatusInternalServerError)
 		return
 	}
@@ -1105,6 +1107,10 @@ func (h *HospitalDashboardHandler) HandleAcknowledgeRide(w http.ResponseWriter, 
 		response.Error(w, "Failed to save", http.StatusInternalServerError)
 		return
 	}
+	h.publishRideEvent(rideDoc, "RIDE_UPDATE", map[string]interface{}{
+		"ride_id":   req.RideID,
+		"readiness": rd,
+	})
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(rd)
 }

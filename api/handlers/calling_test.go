@@ -104,8 +104,14 @@ func (s *stubStore) ListCallsByRide(_ context.Context, _ string) ([]calling.Call
 func (s *stubStore) ListExpiredRingingCalls(_ context.Context, _ time.Duration) ([]calling.CallSession, error) {
 	return nil, nil
 }
-func (s *stubStore) ListActiveRideCalls(_ context.Context, _ string) ([]calling.CallSession, error) {
-	return nil, nil
+func (s *stubStore) ListActiveRideCalls(_ context.Context, rideID string) ([]calling.CallSession, error) {
+	var out []calling.CallSession
+	for _, c := range s.calls {
+		if c.RideID != nil && *c.RideID == rideID && !c.Status.IsTerminal() {
+			out = append(out, *c)
+		}
+	}
+	return out, nil
 }
 func (s *stubStore) RecordWebhookEvent(_ context.Context, _, _, _ string) (bool, error) {
 	return true, nil
@@ -271,5 +277,57 @@ func TestCallingTriageVideoWakesHospitalStaff(t *testing.T) {
 	}
 	if len(pusher.tokens) != 2 {
 		t.Fatalf("expected 2 hospital staff push wakes, got %v", pusher.tokens)
+	}
+}
+
+func TestCallingSimultaneousTriageVideoResolvesGlare(t *testing.T) {
+	hospID := uuid.NewString()
+	driverID := uuid.NewString()
+	staffID := uuid.NewString()
+	rideID := uuid.NewString()
+
+	store := newStubStore()
+	svc := calling.NewService(
+		store,
+		&stubLK{enabled: true, url: "wss://lk.ambigo.test"},
+		nil, nil, nil,
+		&stubRides{r: &ride.Ride{ID: rideID, UserID: uuid.NewString(), DriverID: &driverID, HospitalID: &hospID, Status: ride.StatusInProgress}},
+		&stubHospitalStaffAccounts{},
+		nil, nil,
+		calling.ServiceConfig{},
+	)
+	h := NewCallingHandler(svc)
+
+	// Driver initiates TRIAGE_VIDEO first
+	r1 := httptest.NewRequest(http.MethodPost, "/api/v2/calls/initiate", bytes.NewBufferString(`{"call_type":"TRIAGE_VIDEO","ride_id":"`+rideID+`"}`))
+	r1 = withActorCtx(r1, driverID, "driver")
+	rec1 := httptest.NewRecorder()
+	h.HandleInitiateCall(rec1, r1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 for first initiate, got %d (%s)", rec1.Code, rec1.Body.String())
+	}
+	var res1 calling.InitiateResult
+	_ = json.Unmarshal(rec1.Body.Bytes(), &res1)
+
+	// Hospital staff initiates TRIAGE_VIDEO simultaneously on same ride
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v2/calls/initiate", bytes.NewBufferString(`{"call_type":"TRIAGE_VIDEO","ride_id":"`+rideID+`"}`))
+	r2 = withActorCtx(r2, staffID, "hospital_receptionist")
+	r2 = r2.WithContext(context.WithValue(r2.Context(), middleware.HospitalIDKey, hospID))
+	rec2 := httptest.NewRecorder()
+	h.HandleInitiateCall(rec2, r2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on simultaneous glare initiate, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	var res2 calling.InitiateResult
+	_ = json.Unmarshal(rec2.Body.Bytes(), &res2)
+
+	if len(store.calls) != 1 {
+		t.Fatalf("expected exactly 1 shared call session after glare, got %d", len(store.calls))
+	}
+	if res2.CallID != res1.CallID || res2.RoomName != res1.RoomName {
+		t.Fatalf("expected peer to join same call/room (%s/%s), got (%s/%s)", res1.CallID, res1.RoomName, res2.CallID, res2.RoomName)
+	}
+	if res2.Status != calling.StatusActive {
+		t.Fatalf("expected joined call to transition to ACTIVE, got %s", res2.Status)
 	}
 }
