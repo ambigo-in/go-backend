@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"ambigo-backend/internal/ids"
@@ -278,6 +279,37 @@ func (s *Store) UpdateParticipantState(ctx context.Context, callID, identity, st
 		    left_at = CASE WHEN $3 IN ('LEFT','KICKED','DECLINED') AND left_at IS NULL THEN now() ELSE left_at END
 		WHERE call_id = $1::uuid AND livekit_identity = $2
 	`, callID, identity, state)
+	return err
+}
+
+func (s *Store) UpsertParticipantState(ctx context.Context, callID, role, participantID, identity, displayName, state string, canVideo bool) error {
+	if !ids.IsValid(callID) || identity == "" {
+		return nil
+	}
+	var pid *string
+	if ids.IsValid(participantID) {
+		pid = &participantID
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = "Ambigo"
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO call_participants (
+			call_id, participant_role, participant_id, livekit_identity, display_name, state, can_publish_video, joined_at
+		) VALUES (
+			$1::uuid, $2, $3::uuid, $4, $5, $6, $7,
+			CASE WHEN $6 = 'JOINED' THEN now() ELSE NULL END
+		)
+		ON CONFLICT (call_id, livekit_identity) DO UPDATE SET
+			state = EXCLUDED.state,
+			display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), call_participants.display_name),
+			joined_at = CASE WHEN EXCLUDED.state = 'JOINED' AND call_participants.joined_at IS NULL THEN now() ELSE call_participants.joined_at END,
+			left_at = CASE
+				WHEN EXCLUDED.state IN ('LEFT','KICKED','DECLINED') THEN COALESCE(call_participants.left_at, now())
+				WHEN EXCLUDED.state = 'JOINED' THEN NULL
+				ELSE call_participants.left_at
+			END
+	`, callID, role, pid, identity, displayName, state, canVideo)
 	return err
 }
 

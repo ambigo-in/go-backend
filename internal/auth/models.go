@@ -165,6 +165,7 @@ type HospitalReceptionist struct {
 	JWTToken           *string   `db:"jwt_token" json:"-"`
 	Role               string    `db:"role" json:"role"`
 	RoleID             *string   `db:"role_id" json:"role_id,omitempty"`
+	CanManageRides     bool      `db:"can_manage_rides" json:"can_manage_rides"`
 }
 
 type HospitalStaffRole struct {

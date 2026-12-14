@@ -406,9 +406,10 @@ type CallSignalPayload struct {
 	InitiatorLabel string `json:"initiator_label,omitempty"`
 	CalleeRole     string `json:"callee_role"`
 	CalleeID       string `json:"callee_id,omitempty"`
-	CalleeLabel    string `json:"callee_label,omitempty"`
-	CanPublishVideo bool  `json:"can_publish_video"`
-	RequestID      string `json:"request_id,omitempty"`
+	CalleeLabel     string   `json:"callee_label,omitempty"`
+	CanPublishVideo bool     `json:"can_publish_video"`
+	TargetStaffIDs  []string `json:"target_staff_ids,omitempty"`
+	RequestID       string   `json:"request_id,omitempty"`
 }
 
 // ShortRideRef returns the last 6 alphanumeric chars of a ride UUID,

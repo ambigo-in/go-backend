@@ -230,7 +230,7 @@ func scanHospitalReceptionistRow(row pgx.Row) (*HospitalReceptionist, error) {
 	var invitedAt sql.NullTime
 	var id, hospitalID string
 	var createdByMDID sql.NullString
-	err := row.Scan(&id, &hospitalID, &createdByMDID, &r.Name, &r.Username, &r.PasswordHash, &mobile, &r.Active, &r.CreatedAt, &jwtToken, &email, &status, &mustChange, &invitedAt, &role, &roleID)
+	err := row.Scan(&id, &hospitalID, &createdByMDID, &r.Name, &r.Username, &r.PasswordHash, &mobile, &r.Active, &r.CreatedAt, &jwtToken, &email, &status, &mustChange, &invitedAt, &role, &roleID, &r.CanManageRides)
 	if err != nil {
 		return nil, err
 	}
@@ -1717,13 +1717,13 @@ func (s *Store) CreateHospitalReceptionist(ctx context.Context, r *HospitalRecep
 	if strings.TrimSpace(r.Role) == "" {
 		r.Role = "Staff"
 	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO hospital_receptionists (id, hospital_id, created_by_md_id, name, username, password_hash, mobile, active, jwt_token, created_at, email, status, must_change_password, invited_at, role, role_id) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::uuid)`,
-		r.ID, r.HospitalID, r.CreatedByMDID, r.Name, r.Username, r.PasswordHash, r.Mobile, r.Active, r.JWTToken, r.CreatedAt, r.Email, r.Status, r.MustChangePassword, r.InvitedAt, r.Role, r.RoleID)
+	_, err := s.pool.Exec(ctx, `INSERT INTO hospital_receptionists (id, hospital_id, created_by_md_id, name, username, password_hash, mobile, active, jwt_token, created_at, email, status, must_change_password, invited_at, role, role_id, can_manage_rides) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::uuid, $17)`,
+		r.ID, r.HospitalID, r.CreatedByMDID, r.Name, r.Username, r.PasswordHash, r.Mobile, r.Active, r.JWTToken, r.CreatedAt, r.Email, r.Status, r.MustChangePassword, r.InvitedAt, r.Role, r.RoleID, r.CanManageRides)
 	return err
 }
 
 func (s *Store) FindHospitalReceptionistByUsername(ctx context.Context, username string) (*HospitalReceptionist, error) {
-	row := s.pool.QueryRow(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, username, password_hash, mobile, active, created_at, jwt_token, email, status, must_change_password, invited_at, role, role_id::text FROM hospital_receptionists WHERE username=$1`, username)
+	row := s.pool.QueryRow(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, username, password_hash, mobile, active, created_at, jwt_token, email, status, must_change_password, invited_at, role, role_id::text, can_manage_rides FROM hospital_receptionists WHERE username=$1`, username)
 	r, err := scanHospitalReceptionistRow(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1735,7 +1735,7 @@ func (s *Store) FindHospitalReceptionistByUsername(ctx context.Context, username
 }
 
 func (s *Store) FindHospitalReceptionistByEmail(ctx context.Context, email string) (*HospitalReceptionist, error) {
-	row := s.pool.QueryRow(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, username, password_hash, mobile, active, created_at, jwt_token, email, status, must_change_password, invited_at, role, role_id::text FROM hospital_receptionists WHERE email=$1`, email)
+	row := s.pool.QueryRow(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, username, password_hash, mobile, active, created_at, jwt_token, email, status, must_change_password, invited_at, role, role_id::text, can_manage_rides FROM hospital_receptionists WHERE email=$1`, email)
 	r, err := scanHospitalReceptionistRow(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1750,7 +1750,7 @@ func (s *Store) FindHospitalReceptionistByID(ctx context.Context, id string) (*H
 	if !ids.IsValid(id) {
 		return nil, fmt.Errorf("invalid id: %s", id)
 	}
-	row := s.pool.QueryRow(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, username, password_hash, mobile, active, created_at, jwt_token, email, status, must_change_password, invited_at, role, role_id::text FROM hospital_receptionists WHERE id=$1::uuid`, id)
+	row := s.pool.QueryRow(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, username, password_hash, mobile, active, created_at, jwt_token, email, status, must_change_password, invited_at, role, role_id::text, can_manage_rides FROM hospital_receptionists WHERE id=$1::uuid`, id)
 	r, err := scanHospitalReceptionistRow(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1765,7 +1765,7 @@ func (s *Store) ListReceptionistsByHospital(ctx context.Context, hospitalID stri
 	if !ids.IsValid(hospitalID) {
 		return nil, fmt.Errorf("invalid id: %s", hospitalID)
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, username, password_hash, mobile, active, created_at, jwt_token, email, status, must_change_password, invited_at, role, role_id::text FROM hospital_receptionists WHERE hospital_id=$1::uuid`, hospitalID)
+	rows, err := s.pool.Query(ctx, `SELECT id::text, hospital_id::text, created_by_md_id::text, name, username, password_hash, mobile, active, created_at, jwt_token, email, status, must_change_password, invited_at, role, role_id::text, can_manage_rides FROM hospital_receptionists WHERE hospital_id=$1::uuid`, hospitalID)
 	if err != nil {
 		return nil, err
 	}
@@ -1829,6 +1829,14 @@ func (s *Store) SetReceptionistTempPassword(ctx context.Context, id string, hash
 		return fmt.Errorf("invalid id: %s", id)
 	}
 	_, err := s.pool.Exec(ctx, `UPDATE hospital_receptionists SET password_hash=$2, must_change_password=true, status='invited', active=true, invited_at=now() WHERE id=$1::uuid`, id, hash)
+	return err
+}
+
+func (s *Store) UpdateReceptionistManageRides(ctx context.Context, id string, canManage bool) error {
+	if !ids.IsValid(id) {
+		return fmt.Errorf("invalid id: %s", id)
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE hospital_receptionists SET can_manage_rides=$2 WHERE id=$1::uuid`, id, canManage)
 	return err
 }
 

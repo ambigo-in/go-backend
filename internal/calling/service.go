@@ -31,6 +31,7 @@ type CallStore interface {
 	TransitionCallStatus(ctx context.Context, callID string, fromStatuses []CallStatus, toStatus CallStatus, endReason *string, pstnFallback bool) (*CallSession, error)
 	UpdateCallRoomSID(ctx context.Context, callID, roomSID string) error
 	UpdateParticipantState(ctx context.Context, callID, identity, state string) error
+	UpsertParticipantState(ctx context.Context, callID, role, participantID, identity, displayName, state string, canVideo bool) error
 	CountJoinedParticipants(ctx context.Context, callID string) (int, error)
 	GetActiveCallsForEntity(ctx context.Context, role, accountID, hospitalID string) ([]CallSession, error)
 	ListCallsByRide(ctx context.Context, rideID string) ([]CallSession, error)
@@ -173,10 +174,11 @@ type AcceptResult struct {
 }
 
 type partyDetails struct {
-	role        string
-	id          string
-	displayName string
-	hospitalID  string
+	role           string
+	id             string
+	displayName    string
+	hospitalID     string
+	targetStaffIDs []string
 }
 
 // SetPresenceChecker wires Centrifuge live connection presence after Hub initialization.
@@ -212,13 +214,17 @@ func (s *Service) InitiateCall(ctx context.Context, in InitiateInput) (*Initiate
 				if ex.CallType != CallTypeTriageVideo || ex.Status.IsTerminal() {
 					continue
 				}
-				if !ex.IsParticipant(callerParty.role, callerParty.id, hospitalID) {
+				if s.reconcileSessionIfStale(ctx, ex) {
 					continue
 				}
-				// Simultaneous glare or repeat tap on the same ride: join the active triage session
-				// instead of creating a conflicting second LiveKit room.
+				if !s.isActorParticipant(ctx, ex, callerParty.role, callerParty.id, hospitalID) {
+					continue
+				}
+				// Simultaneous glare or 3rd-party join (e.g. Hospital MD joining ongoing Paramedic+Staff call):
+				// mint a fresh token for the existing active LiveKit room instead of rejecting or creating a second room.
+				callerIdentity := Identity(callerParty.role, callerParty.id)
 				if ex.InitiatorRole == callerParty.role && ex.InitiatorID != nil && *ex.InitiatorID == callerParty.id {
-					callerIdentity := Identity(callerParty.role, callerParty.id)
+					_ = s.store.UpsertParticipantState(ctx, ex.ID, callerParty.role, callerParty.id, callerIdentity, callerParty.displayName, ParticipantJoined, canVideo)
 					tok, tErr := s.livekit.MintToken(ex.RoomName, callerIdentity, callerParty.displayName, canVideo, s.cfg.TokenTTL)
 					if tErr != nil {
 						return nil, tErr
@@ -254,12 +260,12 @@ func (s *Service) InitiateCall(ctx context.Context, in InitiateInput) (*Initiate
 		}
 	}
 
-	callerBusy, err := s.store.HasActiveCall(ctx, callerParty.role, callerParty.id)
+	callerBusy, err := s.hasLiveActiveCall(ctx, callerParty.role, callerParty.id)
 	if err == nil && callerBusy {
 		return nil, ErrCallerBusy
 	}
 	if calleeParty.id != "" {
-		calleeBusy, err := s.store.HasActiveCall(ctx, calleeParty.role, calleeParty.id)
+		calleeBusy, err := s.hasLiveActiveCall(ctx, calleeParty.role, calleeParty.id)
 		if err == nil && calleeBusy {
 			return nil, ErrCalleeBusy
 		}
@@ -364,6 +370,7 @@ func (s *Service) InitiateCall(ctx context.Context, in InitiateInput) (*Initiate
 		CalleeID:        calleeParty.id,
 		CalleeLabel:     calleeParty.displayName,
 		CanPublishVideo: canVideo,
+		TargetStaffIDs:  calleeParty.targetStaffIDs,
 		RequestID:       in.RequestID,
 	}
 	s.publishSignal(eventbus.ChannelCallInvited, sig)
@@ -443,15 +450,16 @@ func (s *Service) resolveParties(ctx context.Context, in InitiateInput) (caller 
 		switch {
 		case isDriverOrAttendantForRide(ctx, s.accounts, in.InitiatorRole, in.InitiatorID, r) ||
 			(in.InitiatorRole == "user" && r.UserID == in.InitiatorID):
-			callee = partyDetails{
-				role:        "hospital_md",
-				displayName: hospName,
-				hospitalID:  hospitalID,
+			eligible := s.eligibleTriageStaff(ctx, hospitalID)
+			targetStaffIDs := make([]string, 0, len(eligible))
+			for _, st := range eligible {
+				targetStaffIDs = append(targetStaffIDs, st.ID)
 			}
-			if s.accounts != nil {
-				if md, _ := s.accounts.FindHospitalMDByHospitalID(ctx, hospitalID); md != nil {
-					callee.id = md.ID
-				}
+			callee = partyDetails{
+				role:           "hospital_receptionist",
+				displayName:    hospName,
+				hospitalID:     hospitalID,
+				targetStaffIDs: targetStaffIDs,
 			}
 		case isHospitalRole(in.InitiatorRole) && in.HospitalCtxID == hospitalID:
 			caller.displayName = hospName
@@ -613,7 +621,7 @@ func (s *Service) MarkRinging(ctx context.Context, callID, actorRole, actorID, h
 	if sess == nil {
 		return nil, ErrNotFound
 	}
-	if !sess.IsParticipant(actorRole, actorID, hospitalCtxID) {
+	if !s.isActorParticipant(ctx, sess, actorRole, actorID, hospitalCtxID) {
 		return nil, ErrForbidden
 	}
 	if sess.Status == StatusRinging || sess.Status == StatusActive {
@@ -641,7 +649,7 @@ func (s *Service) AcceptCall(ctx context.Context, callID, actorRole, actorID, ho
 	if sess == nil {
 		return nil, ErrNotFound
 	}
-	if !sess.IsParticipant(actorRole, actorID, hospitalCtxID) {
+	if !s.isActorParticipant(ctx, sess, actorRole, actorID, hospitalCtxID) {
 		return nil, ErrForbidden
 	}
 	if sess.Status.IsTerminal() {
@@ -659,6 +667,7 @@ func (s *Service) AcceptCall(ctx context.Context, callID, actorRole, actorID, ho
 	canVideo := updated.CallType == CallTypeTriageVideo
 	identity := Identity(actorRole, actorID)
 	displayName := s.resolveDisplayName(ctx, actorRole, actorID)
+	_ = s.store.UpsertParticipantState(ctx, callID, actorRole, actorID, identity, displayName, ParticipantJoined, canVideo)
 	token, err := s.livekit.MintToken(updated.RoomName, identity, displayName, canVideo, s.cfg.TokenTTL)
 	if err != nil {
 		return nil, err
@@ -698,7 +707,7 @@ func (s *Service) IssueFreshToken(ctx context.Context, callID, actorRole, actorI
 	if err != nil || sess == nil {
 		return "", "", ErrNotFound
 	}
-	if !sess.IsParticipant(actorRole, actorID, hospitalCtxID) {
+	if !s.isActorParticipant(ctx, sess, actorRole, actorID, hospitalCtxID) {
 		return "", "", ErrForbidden
 	}
 	if sess.Status.IsTerminal() {
@@ -714,8 +723,12 @@ func (s *Service) DeclineCall(ctx context.Context, callID, actorRole, actorID, h
 	if err != nil || sess == nil {
 		return nil, ErrNotFound
 	}
-	if !sess.IsParticipant(actorRole, actorID, hospitalCtxID) {
+	if !s.isActorParticipant(ctx, sess, actorRole, actorID, hospitalCtxID) {
 		return nil, ErrForbidden
+	}
+	if sess.Status.IsTerminal() || sess.Status == StatusActive {
+		// Another staff member already answered or the caller already cancelled; decline is idempotent.
+		return sess, nil
 	}
 	endReason := EndReasonDeclined
 	if reason == "busy" {
@@ -723,6 +736,10 @@ func (s *Service) DeclineCall(ctx context.Context, callID, actorRole, actorID, h
 	}
 	updated, err := s.store.TransitionCallStatus(ctx, callID, []CallStatus{StatusInitiated, StatusRinging}, StatusDeclined, &endReason, false)
 	if err != nil {
+		latest, _ := s.store.GetCallByID(ctx, callID)
+		if latest != nil && (latest.Status.IsTerminal() || latest.Status == StatusActive) {
+			return latest, nil
+		}
 		return nil, err
 	}
 	_ = s.store.UpdateParticipantState(ctx, callID, Identity(actorRole, actorID), ParticipantDeclined)
@@ -737,12 +754,28 @@ func (s *Service) CancelCall(ctx context.Context, callID, actorRole, actorID, ho
 	if err != nil || sess == nil {
 		return nil, ErrNotFound
 	}
-	if !sess.IsParticipant(actorRole, actorID, hospitalCtxID) {
+	if !s.isActorParticipant(ctx, sess, actorRole, actorID, hospitalCtxID) {
 		return nil, ErrForbidden
+	}
+	if sess.Status.IsTerminal() {
+		return sess, nil
+	}
+	if sess.Status == StatusActive {
+		// Callee already accepted right as caller cancelled -> delegate to graceful EndCall/leave.
+		return s.EndCall(ctx, callID, actorRole, actorID, hospitalCtxID)
 	}
 	reason := EndReasonCallerCancelled
 	updated, err := s.store.TransitionCallStatus(ctx, callID, []CallStatus{StatusInitiated, StatusRinging}, StatusEnded, &reason, false)
 	if err != nil {
+		latest, _ := s.store.GetCallByID(ctx, callID)
+		if latest != nil {
+			if latest.Status.IsTerminal() {
+				return latest, nil
+			}
+			if latest.Status == StatusActive {
+				return s.EndCall(ctx, callID, actorRole, actorID, hospitalCtxID)
+			}
+		}
 		return nil, err
 	}
 	metrics.CallsOutcomeTotal.WithLabelValues(string(updated.CallType), string(updated.Status), reason).Inc()
@@ -758,11 +791,39 @@ func (s *Service) EndCall(ctx context.Context, callID, actorRole, actorID, hospi
 	if err != nil || sess == nil {
 		return nil, ErrNotFound
 	}
-	if !sess.IsParticipant(actorRole, actorID, hospitalCtxID) {
+	if !s.isActorParticipant(ctx, sess, actorRole, actorID, hospitalCtxID) {
 		return nil, ErrForbidden
 	}
 	if sess.Status.IsTerminal() {
 		return sess, nil
+	}
+	identity := Identity(actorRole, actorID)
+	_ = s.store.UpdateParticipantState(ctx, callID, identity, ParticipantLeft)
+	if sess.CallType == CallTypeTriageVideo && sess.Status == StatusActive {
+		remaining := 0
+		if s.livekit != nil && s.livekit.Enabled() {
+			if idsList, exists, lErr := s.livekit.ListRoomParticipants(ctx, sess.RoomName); lErr == nil && exists {
+				for _, pid := range idsList {
+					if pid != identity {
+						remaining++
+					}
+				}
+			}
+		}
+		if dbJoined, err := s.store.CountJoinedParticipants(ctx, callID); err == nil && dbJoined > remaining {
+			remaining = dbJoined
+		}
+		if remaining >= 2 {
+			// WhatsApp 3-party leave: remove only this participant and keep room/call ACTIVE for the rest.
+			if s.livekit != nil && s.livekit.Enabled() {
+				go func(roomName, id string) {
+					rCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+					defer cancel()
+					_ = s.livekit.RemoveParticipant(rCtx, roomName, id)
+				}(sess.RoomName, identity)
+			}
+			return sess, nil
+		}
 	}
 	reason := EndReasonCalleeHangup
 	if sess.InitiatorID != nil && *sess.InitiatorID == actorID && sess.InitiatorRole == actorRole {
@@ -772,6 +833,10 @@ func (s *Service) EndCall(ctx context.Context, callID, actorRole, actorID, hospi
 	}
 	updated, err := s.store.TransitionCallStatus(ctx, callID, []CallStatus{StatusInitiated, StatusRinging, StatusActive}, StatusEnded, &reason, false)
 	if err != nil {
+		latest, _ := s.store.GetCallByID(ctx, callID)
+		if latest != nil && latest.Status.IsTerminal() {
+			return latest, nil
+		}
 		return nil, err
 	}
 	metrics.CallsOutcomeTotal.WithLabelValues(string(updated.CallType), string(updated.Status), reason).Inc()
@@ -946,9 +1011,9 @@ func (s *Service) cleanupLiveKitRoom(roomName string) {
 	_ = s.livekit.DeleteRoom(ctx, roomName)
 }
 
-// collectHospitalCallPushTokens gathers active push tokens for the primary
-// callee (e.g., hospital_md) plus all active MD-created hospital staff when
-// waking a hospital for a TRIAGE_VIDEO call.
+// collectHospitalCallPushTokens gathers active push tokens for eligible triage
+// hospital staff (can_manage_rides == true) when waking a hospital for a
+// TRIAGE_VIDEO call, excluding non-ride staff and Hospital MDs.
 func (s *Service) collectHospitalCallPushTokens(ctx context.Context, sess *CallSession) []DevicePushToken {
 	var tokens []DevicePushToken
 	seen := make(map[string]bool)
@@ -965,25 +1030,98 @@ func (s *Service) collectHospitalCallPushTokens(ctx context.Context, sess *CallS
 			tokens = append(tokens, tok)
 		}
 	}
+	if sess.CallType == CallTypeTriageVideo && sess.HospitalID != nil && *sess.HospitalID != "" && isHospitalRole(sess.CalleeRole) {
+		for _, st := range s.eligibleTriageStaff(ctx, *sess.HospitalID) {
+			stTokens, _ := s.store.ListActivePushTokens(ctx, "hospital_receptionist", st.ID)
+			appendUnique(stTokens)
+		}
+		return tokens
+	}
 	if sess.CalleeID != nil && *sess.CalleeID != "" {
 		primary, _ := s.store.ListActivePushTokens(ctx, sess.CalleeRole, *sess.CalleeID)
 		appendUnique(primary)
 	}
-	if sess.CallType == CallTypeTriageVideo && sess.HospitalID != nil && *sess.HospitalID != "" && isHospitalRole(sess.CalleeRole) {
-		if lister, ok := s.accounts.(HospitalStaffLister); ok {
-			staff, err := lister.ListReceptionistsByHospital(ctx, *sess.HospitalID)
-			if err == nil {
-				for _, st := range staff {
-					if !st.Active || st.Status == "disabled" || st.ID == "" {
-						continue
-					}
-					stTokens, _ := s.store.ListActivePushTokens(ctx, "hospital_receptionist", st.ID)
-					appendUnique(stTokens)
+	return tokens
+}
+
+func (s *Service) eligibleTriageStaff(ctx context.Context, hospitalID string) []auth.HospitalReceptionist {
+	if hospitalID == "" || s.accounts == nil {
+		return nil
+	}
+	lister, ok := s.accounts.(HospitalStaffLister)
+	if !ok {
+		return nil
+	}
+	staff, err := lister.ListReceptionistsByHospital(ctx, hospitalID)
+	if err != nil {
+		return nil
+	}
+	var out []auth.HospitalReceptionist
+	for _, st := range staff {
+		if !st.Active || st.Status == "disabled" || st.ID == "" || !st.CanManageRides {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func (s *Service) isActorParticipant(ctx context.Context, sess *CallSession, role, id, hospitalCtxID string) bool {
+	if sess.IsParticipant(role, id, hospitalCtxID) {
+		return true
+	}
+	if role == "attendant" && sess.CallType == CallTypeTriageVideo && sess.RideID != nil && s.rides != nil && s.accounts != nil {
+		if r, err := s.rides.GetRideByID(ctx, *sess.RideID); err == nil && r != nil {
+			return isDriverOrAttendantForRide(ctx, s.accounts, role, id, r)
+		}
+	}
+	return false
+}
+
+func (s *Service) hasLiveActiveCall(ctx context.Context, role, accountID string) (bool, error) {
+	sessions, err := s.store.GetActiveCallsForEntity(ctx, role, accountID, "")
+	if err != nil {
+		return false, err
+	}
+	for i := range sessions {
+		if !s.reconcileSessionIfStale(ctx, &sessions[i]) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// reconcileSessionIfStale heals orphaned DB call sessions whose RingTimeout elapsed
+// or whose LiveKit room no longer exists / is empty, returning true if the session
+// was terminalized and should no longer block new calls.
+func (s *Service) reconcileSessionIfStale(ctx context.Context, sess *CallSession) bool {
+	if sess == nil || sess.Status.IsTerminal() {
+		return true
+	}
+	if (sess.Status == StatusInitiated || sess.Status == StatusRinging) && time.Since(sess.InitiatedAt) >= s.cfg.RingTimeout {
+		reason := EndReasonNoAnswer
+		if updated, err := s.store.TransitionCallStatus(ctx, sess.ID, []CallStatus{StatusInitiated, StatusRinging}, StatusMissed, &reason, false); err == nil && updated != nil {
+			s.publishSignal(eventbus.ChannelCallStateChanged, signalFromSession(updated))
+			go s.dispatchCancelWake(updated)
+			go s.cleanupLiveKitRoom(updated.RoomName)
+		}
+		return true
+	}
+	if s.livekit != nil && s.livekit.Enabled() && sess.RoomName != "" {
+		participants, roomExists, lkErr := s.livekit.ListRoomParticipants(ctx, sess.RoomName)
+		if lkErr == nil {
+			deadRoom := !roomExists || (sess.Status == StatusActive && len(participants) == 0 && sess.AnsweredAt != nil && time.Since(*sess.AnsweredAt) > 5*time.Second)
+			if deadRoom {
+				reason := EndReasonRoomFinished
+				if updated, err := s.store.TransitionCallStatus(ctx, sess.ID, []CallStatus{StatusInitiated, StatusRinging, StatusActive}, StatusEnded, &reason, false); err == nil && updated != nil {
+					s.publishSignal(eventbus.ChannelCallStateChanged, signalFromSession(updated))
+					go s.cleanupLiveKitRoom(updated.RoomName)
 				}
+				return true
 			}
 		}
 	}
-	return tokens
+	return false
 }
 
 // dispatchWakeWithCentrifugeGrace gives an active Centrifuge client 600ms to ACK

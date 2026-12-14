@@ -20,6 +20,8 @@ type RoomController interface {
 	ClientURL() string
 	CreateRoom(ctx context.Context, roomName string, maxParticipants uint32, emptyTimeoutSec uint32) (string, error)
 	DeleteRoom(ctx context.Context, roomName string) error
+	ListRoomParticipants(ctx context.Context, roomName string) ([]string, bool, error)
+	RemoveParticipant(ctx context.Context, roomName, identity string) error
 	MintToken(roomName, identity, displayName string, canPublishVideo bool, ttl time.Duration) (string, error)
 	ReceiveWebhook(r *http.Request) (*livekit.WebhookEvent, error)
 }
@@ -106,6 +108,48 @@ func (c *LiveKitClient) DeleteRoom(ctx context.Context, roomName string) error {
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_, err := c.roomSvc.DeleteRoom(callCtx, &livekit.DeleteRoomRequest{Room: roomName})
+	return err
+}
+
+func (c *LiveKitClient) ListRoomParticipants(ctx context.Context, roomName string) ([]string, bool, error) {
+	if !c.Enabled() || roomName == "" {
+		return nil, false, ErrLiveKitDisabled
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := c.roomSvc.ListParticipants(callCtx, &livekit.ListParticipantsRequest{Room: roomName})
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "404") {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	identities := make([]string, 0, len(resp.GetParticipants()))
+	for _, p := range resp.GetParticipants() {
+		if id := p.GetIdentity(); id != "" {
+			identities = append(identities, id)
+		}
+	}
+	return identities, true, nil
+}
+
+func (c *LiveKitClient) RemoveParticipant(ctx context.Context, roomName, identity string) error {
+	if !c.Enabled() || roomName == "" || identity == "" {
+		return nil
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := c.roomSvc.RemoveParticipant(callCtx, &livekit.RoomParticipantIdentity{
+		Room:     roomName,
+		Identity: identity,
+	})
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "404") {
+			return nil
+		}
+	}
 	return err
 }
 

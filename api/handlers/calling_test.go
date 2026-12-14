@@ -29,6 +29,10 @@ func (s *stubLK) CreateRoom(_ context.Context, _ string, _ uint32, _ uint32) (st
 	return "RM_1", nil
 }
 func (s *stubLK) DeleteRoom(_ context.Context, _ string) error { return nil }
+func (s *stubLK) ListRoomParticipants(_ context.Context, _ string) ([]string, bool, error) {
+	return nil, true, nil
+}
+func (s *stubLK) RemoveParticipant(_ context.Context, _, _ string) error { return nil }
 func (s *stubLK) MintToken(room, identity, _ string, _ bool, _ time.Duration) (string, error) {
 	return "tok_" + room + "_" + identity, nil
 }
@@ -92,6 +96,9 @@ func (s *stubStore) TransitionCallStatus(_ context.Context, id string, _ []calli
 }
 func (s *stubStore) UpdateCallRoomSID(_ context.Context, _, _ string) error       { return nil }
 func (s *stubStore) UpdateParticipantState(_ context.Context, _, _, _ string) error { return nil }
+func (s *stubStore) UpsertParticipantState(_ context.Context, _, _, _, _, _, _ string, _ bool) error {
+	return nil
+}
 func (s *stubStore) CountJoinedParticipants(_ context.Context, _ string) (int, error) {
 	return 0, nil
 }
@@ -232,18 +239,21 @@ func TestCallingTriageVideoWakesHospitalStaff(t *testing.T) {
 	rideID := uuid.NewString()
 	staff1ID := uuid.NewString()
 	staff2ID := uuid.NewString()
+	billingID := uuid.NewString()
 
 	store := newStubStore()
 	store.toks = []calling.DevicePushToken{
 		{ID: "t1", AccountRole: "hospital_receptionist", AccountID: staff1ID, Platform: "android", FCMToken: "fcm-er-doc", IsActive: true},
 		{ID: "t2", AccountRole: "hospital_receptionist", AccountID: staff2ID, Platform: "android", FCMToken: "fcm-nurse", IsActive: true},
+		{ID: "t3", AccountRole: "hospital_receptionist", AccountID: billingID, Platform: "android", FCMToken: "fcm-billing", IsActive: true},
 	}
 	pusher := &stubPushSender{}
 	accounts := &stubHospitalStaffAccounts{
 		staffByHospital: map[string][]auth.HospitalReceptionist{
 			hospID: {
-				{ID: staff1ID, HospitalID: hospID, Active: true, Status: "active", Role: "ER Doctor"},
-				{ID: staff2ID, HospitalID: hospID, Active: true, Status: "active", Role: "Triage Nurse"},
+				{ID: staff1ID, HospitalID: hospID, Active: true, Status: "active", Role: "ER Doctor", CanManageRides: true},
+				{ID: staff2ID, HospitalID: hospID, Active: true, Status: "active", Role: "Triage Nurse", CanManageRides: true},
+				{ID: billingID, HospitalID: hospID, Active: true, Status: "active", Role: "Billing", CanManageRides: false},
 			},
 		},
 	}
