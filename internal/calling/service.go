@@ -55,6 +55,10 @@ type AccountLookup interface {
 	GetDriverFCMToken(ctx context.Context, driverID string) (*string, error)
 }
 
+type HospitalStaffLister interface {
+	ListReceptionistsByHospital(ctx context.Context, hospitalID string) ([]auth.HospitalReceptionist, error)
+}
+
 type HospitalLookup interface {
 	FindByID(ctx context.Context, id string) (*admin.Hospital, error)
 }
@@ -881,14 +885,55 @@ func (s *Service) cleanupLiveKitRoom(roomName string) {
 	_ = s.livekit.DeleteRoom(ctx, roomName)
 }
 
+// collectHospitalCallPushTokens gathers active push tokens for the primary
+// callee (e.g., hospital_md) plus all active MD-created hospital staff when
+// waking a hospital for a TRIAGE_VIDEO call.
+func (s *Service) collectHospitalCallPushTokens(ctx context.Context, sess *CallSession) []DevicePushToken {
+	var tokens []DevicePushToken
+	seen := make(map[string]bool)
+	appendUnique := func(list []DevicePushToken) {
+		for _, tok := range list {
+			key := tok.ID
+			if key == "" {
+				key = tok.Platform + ":" + tok.FCMToken + ":" + tok.APNsVoIPToken
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			tokens = append(tokens, tok)
+		}
+	}
+	if sess.CalleeID != nil && *sess.CalleeID != "" {
+		primary, _ := s.store.ListActivePushTokens(ctx, sess.CalleeRole, *sess.CalleeID)
+		appendUnique(primary)
+	}
+	if sess.CallType == CallTypeTriageVideo && sess.HospitalID != nil && *sess.HospitalID != "" && isHospitalRole(sess.CalleeRole) {
+		if lister, ok := s.accounts.(HospitalStaffLister); ok {
+			staff, err := lister.ListReceptionistsByHospital(ctx, *sess.HospitalID)
+			if err == nil {
+				for _, st := range staff {
+					if !st.Active || st.Status == "disabled" || st.ID == "" {
+						continue
+					}
+					stTokens, _ := s.store.ListActivePushTokens(ctx, "hospital_receptionist", st.ID)
+					appendUnique(stTokens)
+				}
+			}
+		}
+	}
+	return tokens
+}
+
 // dispatchWakeWithCentrifugeGrace gives an active Centrifuge client 600ms to ACK
 // CALL_INVITE before triggering OS-level APNs PushKit / high-priority FCM wake.
 func (s *Service) dispatchWakeWithCentrifugeGrace(sess *CallSession, sig eventbus.CallSignalPayload) {
-	if sess.CalleeID == nil || *sess.CalleeID == "" {
+	isHospitalTriage := sess.CallType == CallTypeTriageVideo && sess.HospitalID != nil && *sess.HospitalID != "" && isHospitalRole(sess.CalleeRole)
+	if (sess.CalleeID == nil || *sess.CalleeID == "") && !isHospitalTriage {
 		return
 	}
-	calleeID := *sess.CalleeID
-	if s.presence != nil && s.presence.IsConnected(sess.CalleeRole, calleeID) {
+	calleeID := derefStr(sess.CalleeID)
+	if calleeID != "" && s.presence != nil && s.presence.IsConnected(sess.CalleeRole, calleeID) {
 		time.Sleep(600 * time.Millisecond)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		latest, err := s.store.GetCallByID(ctx, sess.ID)
@@ -901,7 +946,7 @@ func (s *Service) dispatchWakeWithCentrifugeGrace(sess *CallSession, sig eventbu
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	tokens, _ := s.store.ListActivePushTokens(ctx, sess.CalleeRole, calleeID)
+	tokens := s.collectHospitalCallPushTokens(ctx, sess)
 	voipPayload := map[string]any{
 		"call_id":           sig.CallID,
 		"room_name":         sig.RoomName,
@@ -946,7 +991,7 @@ func (s *Service) dispatchWakeWithCentrifugeGrace(sess *CallSession, sig eventbu
 	}
 
 	// Backward-compatible fallback if callee hasn't synced device_push_tokens yet.
-	if len(tokens) == 0 && s.push != nil && s.accounts != nil {
+	if len(tokens) == 0 && calleeID != "" && s.push != nil && s.accounts != nil {
 		if fallbackTok := s.lookupLegacyFCMToken(ctx, sess.CalleeRole, calleeID); fallbackTok != "" {
 			_ = s.push.SendDataMessage(ctx, fallbackTok, fcmData)
 		}
@@ -954,13 +999,14 @@ func (s *Service) dispatchWakeWithCentrifugeGrace(sess *CallSession, sig eventbu
 }
 
 func (s *Service) dispatchCancelWake(sess *CallSession) {
-	if sess.CalleeID == nil || *sess.CalleeID == "" || s.push == nil {
+	isHospitalTriage := sess.CallType == CallTypeTriageVideo && sess.HospitalID != nil && *sess.HospitalID != "" && isHospitalRole(sess.CalleeRole)
+	if ((sess.CalleeID == nil || *sess.CalleeID == "") && !isHospitalTriage) || s.push == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	tokens, _ := s.store.ListActivePushTokens(ctx, sess.CalleeRole, *sess.CalleeID)
+	tokens := s.collectHospitalCallPushTokens(ctx, sess)
 	cancelData := map[string]string{
 		"type":    "CALL_CANCELLED",
 		"call_id": sess.ID,
@@ -973,7 +1019,7 @@ func (s *Service) dispatchCancelWake(sess *CallSession) {
 			_ = s.push.SendDataMessage(ctx, dev.FCMToken, cancelData)
 		}
 	}
-	if len(sent) == 0 && s.accounts != nil {
+	if len(sent) == 0 && sess.CalleeID != nil && *sess.CalleeID != "" && s.accounts != nil {
 		if tok := s.lookupLegacyFCMToken(ctx, sess.CalleeRole, *sess.CalleeID); tok != "" {
 			_ = s.push.SendDataMessage(ctx, tok, cancelData)
 		}

@@ -15,12 +15,16 @@ type recordedRidePublish struct {
 }
 
 type fakeRideRealtime struct {
-	published []recordedRidePublish
+	published    []recordedRidePublish
+	hospitalPubs []string
 }
 
 func (f *fakeRideRealtime) PublishToDriver(_, _ string, _ any) {}
 func (f *fakeRideRealtime) PublishToUser(_, _ string, _ any)   {}
-func (f *fakeRideRealtime) PublishToAdmin(_, _ string, _ any)  {}
+func (f *fakeRideRealtime) PublishToHospital(hospitalID, _ string, _ any) {
+	f.hospitalPubs = append(f.hospitalPubs, hospitalID)
+}
+func (f *fakeRideRealtime) PublishToAdmin(_, _ string, _ any) {}
 func (f *fakeRideRealtime) PublishToRide(rideID, msgType string, payload any) {
 	p, _ := payload.(map[string]float64)
 	f.published = append(f.published, recordedRidePublish{

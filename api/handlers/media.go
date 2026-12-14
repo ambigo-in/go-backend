@@ -140,9 +140,6 @@ func (h *MediaHandler) authorizeRideMediaAccess(ctx context.Context, claims *aut
 	if err != nil || rideDoc == nil {
 		return false
 	}
-	if claims.Role == "user" && rideDoc.UserID == claims.ID {
-		return true
-	}
 	if (claims.Role == "driver" || claims.Role == "unvrf_driver") && rideDoc.DriverID != nil && *rideDoc.DriverID == claims.ID {
 		return true
 	}

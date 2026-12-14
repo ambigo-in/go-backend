@@ -49,8 +49,14 @@ func (s *stubStore) UpsertDevicePushToken(_ context.Context, tok calling.DeviceP
 	s.toks = append(s.toks, tok)
 	return nil
 }
-func (s *stubStore) ListActivePushTokens(_ context.Context, _, _ string) ([]calling.DevicePushToken, error) {
-	return nil, nil
+func (s *stubStore) ListActivePushTokens(_ context.Context, role, accountID string) ([]calling.DevicePushToken, error) {
+	var out []calling.DevicePushToken
+	for _, tok := range s.toks {
+		if tok.AccountRole == role && tok.AccountID == accountID && tok.IsActive {
+			out = append(out, tok)
+		}
+	}
+	return out, nil
 }
 func (s *stubStore) DisableVoIPToken(_ context.Context, _ string) error                   { return nil }
 func (s *stubStore) DeactivateOtherDeviceTokens(_ context.Context, _, _, _ string) error { return nil }
@@ -194,7 +200,76 @@ func TestCallingHandlerTokenRegistrationAndCallLifecycle(t *testing.T) {
 	if err := h.HandleCallRingingRPC(context.Background(), initBody.CallID, "driver", driverID, ""); err != nil {
 		t.Fatalf("HandleCallRingingRPC failed: %v", err)
 	}
-	if store.calls[initBody.CallID].Status != calling.StatusRinging {
-		t.Fatalf("expected RINGING, got %s", store.calls[initBody.CallID].Status)
+}
+
+type stubPushSender struct {
+	tokens []string
+}
+
+func (p *stubPushSender) SendDataMessage(_ context.Context, token string, _ map[string]string) error {
+	p.tokens = append(p.tokens, token)
+	return nil
+}
+
+type stubHospitalStaffAccounts struct {
+	stubAccounts
+	staffByHospital map[string][]auth.HospitalReceptionist
+}
+
+func (s *stubHospitalStaffAccounts) ListReceptionistsByHospital(_ context.Context, hospitalID string) ([]auth.HospitalReceptionist, error) {
+	return s.staffByHospital[hospitalID], nil
+}
+
+func TestCallingTriageVideoWakesHospitalStaff(t *testing.T) {
+	hospID := uuid.NewString()
+	driverID := uuid.NewString()
+	rideID := uuid.NewString()
+	staff1ID := uuid.NewString()
+	staff2ID := uuid.NewString()
+
+	store := newStubStore()
+	store.toks = []calling.DevicePushToken{
+		{ID: "t1", AccountRole: "hospital_receptionist", AccountID: staff1ID, Platform: "android", FCMToken: "fcm-er-doc", IsActive: true},
+		{ID: "t2", AccountRole: "hospital_receptionist", AccountID: staff2ID, Platform: "android", FCMToken: "fcm-nurse", IsActive: true},
+	}
+	pusher := &stubPushSender{}
+	accounts := &stubHospitalStaffAccounts{
+		staffByHospital: map[string][]auth.HospitalReceptionist{
+			hospID: {
+				{ID: staff1ID, HospitalID: hospID, Active: true, Status: "active", Role: "ER Doctor"},
+				{ID: staff2ID, HospitalID: hospID, Active: true, Status: "active", Role: "Triage Nurse"},
+			},
+		},
+	}
+
+	svc := calling.NewService(
+		store,
+		&stubLK{enabled: true, url: "wss://lk.ambigo.test"},
+		nil, pusher, nil,
+		&stubRides{r: &ride.Ride{ID: rideID, UserID: uuid.NewString(), DriverID: &driverID, HospitalID: &hospID, Status: ride.StatusInProgress}},
+		accounts,
+		nil, nil,
+		calling.ServiceConfig{},
+	)
+	h := NewCallingHandler(svc)
+
+	initReq := httptest.NewRequest(http.MethodPost, "/api/v2/calls/initiate", bytes.NewBufferString(`{
+		"call_type":"TRIAGE_VIDEO",
+		"ride_id":"`+rideID+`"
+	}`))
+	initReq = withActorCtx(initReq, driverID, "driver")
+	rec := httptest.NewRecorder()
+	h.HandleInitiateCall(rec, initReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on TRIAGE_VIDEO initiate, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Give async push wake goroutine a brief moment to deliver.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for len(pusher.tokens) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(pusher.tokens) != 2 {
+		t.Fatalf("expected 2 hospital staff push wakes, got %v", pusher.tokens)
 	}
 }

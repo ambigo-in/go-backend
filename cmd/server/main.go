@@ -700,6 +700,7 @@ func main() {
 	mux.Handle("POST /api/v2/rides/chat", requireUserOrAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleSendRideChat)))
 	mux.Handle("POST /api/v2/rides/chat/image", requireUserOrAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleSendRideChatImage)))
 	mux.Handle("POST /api/v2/hospital/rides/chat", requireAnyHospital(http.HandlerFunc(hospitalDashboardHandler.HandleHospitalSendRideChat)))
+	mux.Handle("POST /api/v2/hospital/rides/chat/image", requireAnyHospital(http.HandlerFunc(hospitalDashboardHandler.HandleHospitalSendRideChatImage)))
 	// Attendant: get hospital contact for a ride
 	mux.Handle("POST /api/v2/attendant/hospital/contact", requireAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleAttendantHospitalContact)))
 	mux.Handle("POST /api/v2/attendant/rides/current", requireAttendant(http.HandlerFunc(hospitalDashboardHandler.HandleAttendantCurrentRide)))

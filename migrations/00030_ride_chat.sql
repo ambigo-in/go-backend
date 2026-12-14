@@ -1,5 +1,5 @@
 -- +goose Up
--- Migration 00030: Hybrid Ride Chat Messages (Text & Private Photos)
+-- Migration 00030: Hybrid Ride Chat Messages (Text & Private Photos) with Role Attribution
 CREATE TABLE IF NOT EXISTS ride_chat_messages (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     ride_id      UUID NOT NULL REFERENCES rides(id) ON DELETE CASCADE,
@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS ride_chat_messages (
     media_path   TEXT NOT NULL DEFAULT '',
     sender_id    TEXT NOT NULL,
     source       TEXT NOT NULL CHECK (source IN ('attendant', 'user', 'driver', 'hospital')),
+    sender_role  TEXT NOT NULL DEFAULT '',
+    sender_name  TEXT NOT NULL DEFAULT '',
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

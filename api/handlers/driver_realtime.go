@@ -23,6 +23,7 @@ type RealtimePublisher interface {
 	PublishToDriver(driverID, msgType string, payload any)
 	PublishToUser(userID, msgType string, payload any)
 	PublishToRide(rideID, msgType string, payload any)
+	PublishToHospital(hospitalID, msgType string, payload any)
 	PublishToAdmin(channelSuffix, msgType string, payload any)
 }
 

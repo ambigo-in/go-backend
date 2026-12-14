@@ -1330,9 +1330,9 @@ func (s *Store) AppendChatMessage(ctx context.Context, msg *ChatMessage) error {
 		msg.CreatedAt = time.Now().UTC()
 	}
 	_, err := s.db.Exec(ctx,
-		`INSERT INTO ride_chat_messages (id, ride_id, message_type, body, media_path, sender_id, source, created_at)
-		 VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8)`,
-		msg.ID, msg.RideID, msg.MessageType, msg.Body, msg.MediaPath, msg.SenderID, msg.Source, msg.CreatedAt,
+		`INSERT INTO ride_chat_messages (id, ride_id, message_type, body, media_path, sender_id, source, sender_role, sender_name, created_at)
+		 VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		msg.ID, msg.RideID, msg.MessageType, msg.Body, msg.MediaPath, msg.SenderID, msg.Source, msg.SenderRole, msg.SenderName, msg.CreatedAt,
 	)
 	return err
 }
@@ -1340,7 +1340,7 @@ func (s *Store) AppendChatMessage(ctx context.Context, msg *ChatMessage) error {
 // ListChatMessages returns chat messages for a ride, ordered oldest -> newest.
 func (s *Store) ListChatMessages(ctx context.Context, rideID string) ([]ChatMessage, error) {
 	rows, err := s.db.Query(ctx,
-		`SELECT id::text, ride_id::text, message_type, body, media_path, sender_id, source, created_at
+		`SELECT id::text, ride_id::text, message_type, body, media_path, sender_id, source, COALESCE(sender_role, ''), COALESCE(sender_name, ''), created_at
 		 FROM ride_chat_messages WHERE ride_id=$1::uuid ORDER BY created_at ASC`,
 		rideID,
 	)
@@ -1351,7 +1351,7 @@ func (s *Store) ListChatMessages(ctx context.Context, rideID string) ([]ChatMess
 	var out []ChatMessage
 	for rows.Next() {
 		var m ChatMessage
-		if err := rows.Scan(&m.ID, &m.RideID, &m.MessageType, &m.Body, &m.MediaPath, &m.SenderID, &m.Source, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.RideID, &m.MessageType, &m.Body, &m.MediaPath, &m.SenderID, &m.Source, &m.SenderRole, &m.SenderName, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		if m.MediaPath != "" {
@@ -1374,7 +1374,7 @@ func (s *Store) ListChatMessagesBatch(ctx context.Context, rideIDs []string) (ma
 		return map[string][]ChatMessage{}, nil
 	}
 	rows, err := s.db.Query(ctx,
-		`SELECT id::text, ride_id::text, message_type, body, media_path, sender_id, source, created_at
+		`SELECT id::text, ride_id::text, message_type, body, media_path, sender_id, source, COALESCE(sender_role, ''), COALESCE(sender_name, ''), created_at
 		 FROM ride_chat_messages WHERE ride_id = ANY($1::uuid[]) ORDER BY ride_id, created_at ASC`,
 		rideIDs,
 	)
@@ -1385,7 +1385,7 @@ func (s *Store) ListChatMessagesBatch(ctx context.Context, rideIDs []string) (ma
 	m := make(map[string][]ChatMessage, len(rideIDs))
 	for rows.Next() {
 		var msg ChatMessage
-		if err := rows.Scan(&msg.ID, &msg.RideID, &msg.MessageType, &msg.Body, &msg.MediaPath, &msg.SenderID, &msg.Source, &msg.CreatedAt); err != nil {
+		if err := rows.Scan(&msg.ID, &msg.RideID, &msg.MessageType, &msg.Body, &msg.MediaPath, &msg.SenderID, &msg.Source, &msg.SenderRole, &msg.SenderName, &msg.CreatedAt); err != nil {
 			return nil, err
 		}
 		if msg.MediaPath != "" {

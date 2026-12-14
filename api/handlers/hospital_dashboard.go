@@ -505,13 +505,16 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 		response.Error(w, "Condition can only be updated during active ride", http.StatusBadRequest)
 		return
 	}
+	senderRole, senderName := h.resolveActorRoleAndName(r.Context(), role, userID)
 	upd := ride.ConditionUpdate{
-		ID:        ids.New(),
-		Level:     level,
-		Severity:  ride.ConditionSeverity(level),
-		Note:      req.Note,
-		Source:    source,
-		CreatedAt: time.Now().UTC(),
+		ID:         ids.New(),
+		Level:      level,
+		Severity:   ride.ConditionSeverity(level),
+		Note:       req.Note,
+		Source:     source,
+		SenderRole: senderRole,
+		SenderName: senderName,
+		CreatedAt:  time.Now().UTC(),
 	}
 	if err := h.RideStore.AppendConditionUpdate(r.Context(), rideID, upd); err != nil {
 		response.Error(w, "Failed to update", http.StatusInternalServerError)
@@ -539,14 +542,16 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 		_ = h.EventBus.PublishEvent(eventbus.ChannelRideConditionUpdated, evt)
 	}
 	condPayload := map[string]interface{}{
-		"id":         upd.ID,
-		"ride_id":    rideID,
-		"level":      level,
-		"severity":   upd.Severity,
-		"note":       req.Note,
-		"source":     source,
-		"sender_id":  userID,
-		"created_at": upd.CreatedAt.Format(time.RFC3339Nano),
+		"id":          upd.ID,
+		"ride_id":     rideID,
+		"level":       level,
+		"severity":    upd.Severity,
+		"note":        req.Note,
+		"source":      source,
+		"sender_id":   userID,
+		"sender_role": upd.SenderRole,
+		"sender_name": upd.SenderName,
+		"created_at":  upd.CreatedAt.Format(time.RFC3339Nano),
 	}
 	h.publishRideEvent(rideDoc, "CONDITION_UPDATE", condPayload)
 	w.Header().Set("Content-Type", "application/json")
@@ -555,6 +560,56 @@ func (h *HospitalDashboardHandler) HandleUpdateRideCondition(w http.ResponseWrit
 		"level":            level,
 		"condition_update": upd,
 	})
+}
+
+func (h *HospitalDashboardHandler) resolveActorRoleAndName(ctx context.Context, role, actorID string) (string, string) {
+	switch role {
+	case "attendant":
+		lookup := h.findAttendant
+		if lookup == nil && h.AuthStore != nil {
+			lookup = h.AuthStore.FindAmbulanceAttendantByID
+		}
+		if lookup != nil {
+			if att, err := lookup(ctx, actorID); err == nil && att != nil {
+				return "Paramedic", strings.TrimSpace(att.Name)
+			}
+		}
+		return "Paramedic", ""
+	case "hospital_receptionist", "hospital_staff":
+		if h.AuthStore != nil {
+			if recept, err := h.AuthStore.FindHospitalReceptionistByID(ctx, actorID); err == nil && recept != nil {
+				rName := strings.TrimSpace(recept.Role)
+				if rName == "" {
+					rName = "Hospital Staff"
+				}
+				return rName, strings.TrimSpace(recept.Name)
+			}
+		}
+		return "Hospital Staff", ""
+	case "hospital_md":
+		if h.AuthStore != nil {
+			if md, err := h.AuthStore.FindHospitalMDByID(ctx, actorID); err == nil && md != nil {
+				return "Hospital MD", strings.TrimSpace(md.Name)
+			}
+		}
+		return "Hospital MD", ""
+	case "driver", "unvrf_driver":
+		if h.AuthStore != nil {
+			if drv, err := h.AuthStore.FindDriverByID(ctx, actorID); err == nil && drv != nil {
+				return "Driver", strings.TrimSpace(drv.Name)
+			}
+		}
+		return "Driver", ""
+	case "user":
+		if h.AuthStore != nil {
+			if usr, err := h.AuthStore.FindUserByID(ctx, actorID); err == nil && usr != nil {
+				return "Patient", strings.TrimSpace(usr.Name)
+			}
+		}
+		return "Patient", ""
+	default:
+		return "Update", ""
+	}
 }
 
 func (h *HospitalDashboardHandler) authorizeUserOrAttendantForRide(ctx context.Context, userID, role string, rideDoc *ride.Ride) (string, int, string) {
@@ -587,6 +642,9 @@ func (h *HospitalDashboardHandler) publishRideEvent(rideDoc *ride.Ride, eventTyp
 	}
 	if h.Realtime != nil {
 		h.Realtime.PublishToRide(rideDoc.ID, eventType, payload)
+		if rideDoc.HospitalID != nil && *rideDoc.HospitalID != "" {
+			h.Realtime.PublishToHospital(*rideDoc.HospitalID, eventType, payload)
+		}
 	}
 }
 
@@ -607,6 +665,8 @@ func (h *HospitalDashboardHandler) persistAndBroadcastChatMessage(ctx context.Co
 		"media_url":    msg.MediaURL,
 		"source":       msg.Source,
 		"sender_id":    msg.SenderID,
+		"sender_role":  msg.SenderRole,
+		"sender_name":  msg.SenderName,
 		"created_at":   msg.CreatedAt.Format(time.RFC3339Nano),
 	}
 	h.publishRideEvent(rideDoc, websocket.EventRideChatMessage, payload)
@@ -658,6 +718,7 @@ func (h *HospitalDashboardHandler) HandleSendRideChat(w http.ResponseWriter, r *
 		response.Error(w, "Chat messages can only be sent during active ride", http.StatusBadRequest)
 		return
 	}
+	senderRole, senderName := h.resolveActorRoleAndName(r.Context(), role, userID)
 	msg := &ride.ChatMessage{
 		ID:          ids.New(),
 		RideID:      rideDoc.ID,
@@ -665,11 +726,81 @@ func (h *HospitalDashboardHandler) HandleSendRideChat(w http.ResponseWriter, r *
 		Body:        body,
 		SenderID:    userID,
 		Source:      source,
+		SenderRole:  senderRole,
+		SenderName:  senderName,
 		ClientID:    strings.TrimSpace(req.ClientID),
 		CreatedAt:   time.Now().UTC(),
 	}
 	if err := h.persistAndBroadcastChatMessage(r.Context(), rideDoc, msg); err != nil {
 		response.Error(w, "Failed to send message", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(msg)
+}
+
+func (h *HospitalDashboardHandler) saveRideChatImageFromRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	rideDoc *ride.Ride,
+	senderID, source, senderRole, senderName, caption, clientID string,
+) {
+	file, _, err := r.FormFile("image")
+	if err != nil {
+		response.Error(w, "Missing image file", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (5<<20)+1))
+	if err != nil || len(data) == 0 {
+		response.Error(w, "Failed to read image", http.StatusBadRequest)
+		return
+	}
+	if len(data) > 5<<20 {
+		response.Error(w, "Image exceeds 5 MB limit", http.StatusBadRequest)
+		return
+	}
+	contentType := http.DetectContentType(data)
+	var ext string
+	switch contentType {
+	case "image/jpeg":
+		ext = "jpg"
+	case "image/png":
+		ext = "png"
+	case "image/webp":
+		ext = "webp"
+	default:
+		response.Error(w, "Unsupported image format (JPEG, PNG, or WebP only)", http.StatusBadRequest)
+		return
+	}
+	if h.StorageSvc == nil {
+		response.Error(w, "Storage service unavailable", http.StatusInternalServerError)
+		return
+	}
+	msgID := ids.New()
+	objectPath := "rides/" + rideDoc.ID + "/chat/" + msgID + "." + ext
+	mediaURL, err := h.StorageSvc.UploadBytes(r.Context(), objectPath, data, contentType)
+	if err != nil {
+		logger.Log.Error().Err(err).Str("ride_id", rideDoc.ID).Msg("Failed to upload chat image")
+		response.Error(w, "Failed to upload image", http.StatusInternalServerError)
+		return
+	}
+	msg := &ride.ChatMessage{
+		ID:          msgID,
+		RideID:      rideDoc.ID,
+		MessageType: "image",
+		Body:        caption,
+		MediaPath:   objectPath,
+		MediaURL:    mediaURL,
+		SenderID:    senderID,
+		Source:      source,
+		SenderRole:  senderRole,
+		SenderName:  senderName,
+		ClientID:    clientID,
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := h.persistAndBroadcastChatMessage(r.Context(), rideDoc, msg); err != nil {
+		response.Error(w, "Failed to save image message", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -719,65 +850,8 @@ func (h *HospitalDashboardHandler) HandleSendRideChatImage(w http.ResponseWriter
 		response.Error(w, "Chat images can only be sent during active ride", http.StatusBadRequest)
 		return
 	}
-
-	file, _, err := r.FormFile("image")
-	if err != nil {
-		response.Error(w, "Missing image file", http.StatusBadRequest)
-		return
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, (5<<20)+1))
-	if err != nil || len(data) == 0 {
-		response.Error(w, "Failed to read image", http.StatusBadRequest)
-		return
-	}
-	if len(data) > 5<<20 {
-		response.Error(w, "Image exceeds 5 MB limit", http.StatusBadRequest)
-		return
-	}
-	contentType := http.DetectContentType(data)
-	var ext string
-	switch contentType {
-	case "image/jpeg":
-		ext = "jpg"
-	case "image/png":
-		ext = "png"
-	case "image/webp":
-		ext = "webp"
-	default:
-		response.Error(w, "Unsupported image format (JPEG, PNG, or WebP only)", http.StatusBadRequest)
-		return
-	}
-	if h.StorageSvc == nil {
-		response.Error(w, "Storage service unavailable", http.StatusInternalServerError)
-		return
-	}
-	msgID := ids.New()
-	objectPath := "rides/" + rideDoc.ID + "/chat/" + msgID + "." + ext
-	mediaURL, err := h.StorageSvc.UploadBytes(r.Context(), objectPath, data, contentType)
-	if err != nil {
-		logger.Log.Error().Err(err).Str("ride_id", rideDoc.ID).Msg("Failed to upload chat image")
-		response.Error(w, "Failed to upload image", http.StatusInternalServerError)
-		return
-	}
-	msg := &ride.ChatMessage{
-		ID:          msgID,
-		RideID:      rideDoc.ID,
-		MessageType: "image",
-		Body:        caption,
-		MediaPath:   objectPath,
-		MediaURL:    mediaURL,
-		SenderID:    userID,
-		Source:      source,
-		ClientID:    clientID,
-		CreatedAt:   time.Now().UTC(),
-	}
-	if err := h.persistAndBroadcastChatMessage(r.Context(), rideDoc, msg); err != nil {
-		response.Error(w, "Failed to save image message", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(msg)
+	senderRole, senderName := h.resolveActorRoleAndName(r.Context(), role, userID)
+	h.saveRideChatImageFromRequest(w, r, rideDoc, userID, source, senderRole, senderName, caption, clientID)
 }
 
 // HandleHospitalSendRideChat lets authorized hospital staff send text replies
@@ -789,6 +863,7 @@ func (h *HospitalDashboardHandler) HandleHospitalSendRideChat(w http.ResponseWri
 		return
 	}
 	userID, _ := r.Context().Value(middleware.UserIDKey).(string)
+	role, _ := r.Context().Value(middleware.UserRoleKey).(string)
 	var req struct {
 		RideID   string `json:"ride_id"`
 		Body     string `json:"body"`
@@ -826,6 +901,7 @@ func (h *HospitalDashboardHandler) HandleHospitalSendRideChat(w http.ResponseWri
 		response.Error(w, "Chat replies can only be sent during active ride", http.StatusBadRequest)
 		return
 	}
+	senderRole, senderName := h.resolveActorRoleAndName(r.Context(), role, userID)
 	msg := &ride.ChatMessage{
 		ID:          ids.New(),
 		RideID:      rideDoc.ID,
@@ -833,6 +909,8 @@ func (h *HospitalDashboardHandler) HandleHospitalSendRideChat(w http.ResponseWri
 		Body:        body,
 		SenderID:    userID,
 		Source:      "hospital",
+		SenderRole:  senderRole,
+		SenderName:  senderName,
 		ClientID:    strings.TrimSpace(req.ClientID),
 		CreatedAt:   time.Now().UTC(),
 	}
@@ -842,6 +920,55 @@ func (h *HospitalDashboardHandler) HandleHospitalSendRideChat(w http.ResponseWri
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(msg)
+}
+
+// HandleHospitalSendRideChatImage lets authorized hospital staff/MD upload a
+// photo reply into the ride chat timeline.
+func (h *HospitalDashboardHandler) HandleHospitalSendRideChatImage(w http.ResponseWriter, r *http.Request) {
+	hid, ok := hospitalIDFromContext(r)
+	if !ok {
+		response.Error(w, "Hospital not linked", http.StatusBadRequest)
+		return
+	}
+	userID, _ := r.Context().Value(middleware.UserIDKey).(string)
+	role, _ := r.Context().Value(middleware.UserRoleKey).(string)
+	if err := r.ParseMultipartForm(5 << 20); err != nil {
+		response.Error(w, "Image upload too large or malformed (max 5 MB)", http.StatusBadRequest)
+		return
+	}
+	rideID := strings.TrimSpace(r.FormValue("ride_id"))
+	if rideID == "" || !ids.IsValid(rideID) {
+		response.Error(w, "Valid ride_id required", http.StatusBadRequest)
+		return
+	}
+	caption := strings.TrimSpace(r.FormValue("caption"))
+	if len(caption) > 2000 {
+		response.Error(w, "Caption too long (max 2000 chars)", http.StatusBadRequest)
+		return
+	}
+	clientID := strings.TrimSpace(r.FormValue("client_id"))
+
+	rideDoc, err := h.RideStore.GetRideByID(r.Context(), rideID)
+	if err != nil {
+		response.Error(w, "Failed to fetch ride", http.StatusInternalServerError)
+		return
+	}
+	if rideDoc == nil {
+		response.Error(w, "Ride not found", http.StatusNotFound)
+		return
+	}
+	if rideDoc.HospitalID == nil || *rideDoc.HospitalID != hid {
+		response.Error(w, "Forbidden: different hospital", http.StatusForbidden)
+		return
+	}
+	switch rideDoc.Status {
+	case ride.StatusSearching, ride.StatusAssigned, ride.StatusArrived, ride.StatusInProgress:
+	default:
+		response.Error(w, "Chat replies can only be sent during active ride", http.StatusBadRequest)
+		return
+	}
+	senderRole, senderName := h.resolveActorRoleAndName(r.Context(), role, userID)
+	h.saveRideChatImageFromRequest(w, r, rideDoc, userID, "hospital", senderRole, senderName, caption, clientID)
 }
 
 func (h *HospitalDashboardHandler) HandleAttendantHospitalContact(w http.ResponseWriter, r *http.Request) {

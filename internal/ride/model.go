@@ -48,12 +48,14 @@ type TimeLog struct {
 }
 
 type ConditionUpdate struct {
-	ID        string    `db:"id" json:"id,omitempty"`
-	Level     string    `db:"level" json:"level"` // stable | serious | critical | worsening
-	Severity  int       `db:"severity" json:"severity"`
-	Note      string    `db:"note" json:"note,omitempty"`
-	Source    string    `db:"source" json:"source"` // user | attendant
-	CreatedAt time.Time `db:"created_at" json:"created_at"`
+	ID         string    `db:"id" json:"id,omitempty"`
+	Level      string    `db:"level" json:"level"` // stable | serious | critical | worsening
+	Severity   int       `db:"severity" json:"severity"`
+	Note       string    `db:"note" json:"note,omitempty"`
+	Source     string    `db:"source" json:"source"` // user | attendant
+	SenderRole string    `db:"-" json:"sender_role,omitempty"`
+	SenderName string    `db:"-" json:"sender_name,omitempty"`
+	CreatedAt  time.Time `db:"created_at" json:"created_at"`
 }
 
 type ChatMessage struct {
@@ -65,6 +67,8 @@ type ChatMessage struct {
 	MediaURL    string    `db:"-" json:"media_url,omitempty"`
 	SenderID    string    `db:"sender_id" json:"sender_id"`
 	Source      string    `db:"source" json:"source"` // attendant | user | driver | hospital
+	SenderRole  string    `db:"sender_role" json:"sender_role,omitempty"`
+	SenderName  string    `db:"sender_name" json:"sender_name,omitempty"`
 	ClientID    string    `db:"-" json:"client_id,omitempty"`
 	CreatedAt   time.Time `db:"created_at" json:"created_at"`
 }
